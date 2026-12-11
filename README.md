@@ -12,15 +12,7 @@
   <a href="https://github.com/dreizehnutters/DivideAndScan/actions/workflows/ci.yml"><img src="https://github.com/dreizehnutters/DivideAndScan/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
 </p>
 
-<div align="center">
-
-### Featured Projects
-
-<a href="https://github.com/NixOS/nixpkgs/blob/master/pkgs/tools/security/das/default.nix#gh-light-mode-only"><img src="https://raw.githubusercontent.com/NixOS/nixos-homepage/master/logo/nixos-hires.png" width="200px" alt="NixOS"/></a><a href="https://github.com/NixOS/nixpkgs/blob/master/pkgs/tools/security/das/default.nix#gh-dark-mode-only"><img src="https://raw.githubusercontent.com/NixOS/nixos-artwork/master/logo/nixos-white.png" width="200px" alt="NixOS"/></a> | <a href="https://offsec.tools/tool/divideandscan"><img src="https://github.com/gwen001/offsectools_www/raw/main/static/img/logo.png" width="150px" alt="offsec.tools"/></a>
-:-: | :-:
-[**NixOS**](https://nixos.org/) | [**offsec.tools**](https://offsec.tools/)
-
-</div>
+> **Fork Notice:** This repository is an actively extended fork of [snovvcrash/DivideAndScan](https://github.com/snovvcrash/DivideAndScan) (BSD-2-Clause). It adds full **UDP & IPv6** support, an **incremental 4-phase internal enumeration workflow** (`discover` → `add -alive` → `scan` → concluding top-N UDP scan, orchestrated via `enum`), curated IT + OT/ICS NSE profiles, a **pure-Python lossless XML merger & diff engine** with derived `.nmap`/`.gnmap` reports (`report`, `view`, `diff`), multi-format scan ingestion (`import`), scope exclusions (`-exclude`), per-engagement workspaces (`-home`/`DAS_HOME`), `--dry-run`, `doctor`, and security/supply-chain hardening. Upstream packages (e.g. NixOS, PyPI, offsec.tools) track the original repo, not this fork.
 
 ---
 
@@ -30,11 +22,11 @@
 2. **Open Port Sweep** (`add`): discover open TCP & UDP ports on alive hosts with a fast port scanner and store them in TinyDB.
 3. **Targeted Service & NSE Scans** (`scan`): run Nmap individually per target with version detection, OS detection, and curated NSE scripts (`default`, `fast`, `slow` profiles or custom options).
 4. **Concluding Top-N UDP Scan** (`-udp-top 25` by default): conclude host enumeration with an Nmap UDP top-ports service scan (`-sUV --top-ports N`) and feed confirmed open UDP ports back into the DB.
-5. **Unified Report Merging & Diffing** (`report`, `diff`): losslessly merge separate TCP, UDP, and IPv6 Nmap XML outputs into a single ground-truth XML (maximizing service/CPE/NSE script detail across passes), derive unified `.nmap`, `.gnmap`, and `.html` reports directly from it, and optionally diff baseline vs. current scans for NmapView.
+5. **Unified Report Merging & Diffing** (`report`, `view`, `diff`): losslessly merge separate TCP, UDP, and IPv6 Nmap XML outputs into a single ground-truth XML (maximizing service/CPE/NSE script detail across passes), derive unified `.nmap`, `.gnmap`, and `.html` reports directly from it, inspect results in terminal tables/JSON, and optionally diff baseline vs. current scans.
 
-You can run every phase independently or execute the entire incremental workflow end-to-end with `das enum`.
+You can run every phase independently, ingest existing scans at any time (`import`), or execute the entire incremental workflow end-to-end with `das enum`.
 
-For the 1st phase a *fast port scanner*\* is intended to be used, whose output is parsed and stored in a single file database ([TinyDB](https://github.com/msiemens/tinydb)). Next, during the 2nd phase individual Nmap scans are launched for each target with its set of open ports (multiprocessing is supported) according to the database data. Finally, in the 3rd phase separate Nmap outputs are merged into a single report in different formats (XML / HTML / simple text / grepable) with [nMap_Merger](https://github.com/CBHue/nMap_Merger). The visualization portion is provided by [DrawNmap](https://github.com/jor6PS/DrawNmap).
+Scan state is stored in [TinyDB](https://github.com/msiemens/tinydb), XML merging/diffing and `.nmap`/`.gnmap` rendering are implemented natively in pure Python (`das.merge`), HTML rendering uses `xsltproc` with a locally cached XSLT stylesheet (`das xsl --update`), and optional graph visualization (`das[draw]`) is inspired by [DrawNmap](https://github.com/jor6PS/DrawNmap).
 
 Potential use cases:
 
@@ -352,35 +344,32 @@ class AddPortscanOutput(IAddPortscanOutput):
 ## Help
 
 ```
-usage: das [-h] [-db DB] {db,add,scan,dns,report,parse,draw,tree,help} ...
-
- -----------------------------------------------------------------------------------------------
-|  ________  .__      .__    .___        _____              .____________                       |
-|  \______ \ |__|__  _|__| __| _/____   /  _  \   ____    __| _/   _____/ ____ _____    ____    |
-|   |    |  \|  \  \/ /  |/ __ |/ __ \ /  /_\  \ /    \  / __ |\_____  \_/ ___\\__  \  /    \   |
-|   |    `   \  |\   /|  / /_/ \  ___//    |    \   |  \/ /_/ |/        \  \___ / __ \|   |  \  |
-|  /_______  /__| \_/ |__\____ |\___  >____|__  /___|  /\____ /_______  /\___  >____  /___|  /  |
-|          \/                 \/    \/        \/     \/      \/       \/     \/     \/     \/   |
-|  {@snovvcrash}            {https://github.com/snovvcrash/DivideAndScan}             {vX.Y.Z}  |
- -----------------------------------------------------------------------------------------------
+usage: das [-h] [-db DB] [-home DIR]
+           {db,discover,add,import,scan,enum,dns,report,view,diff,xsl,parse,draw,doctor,tree,help} ...
 
 positional arguments:
-  {db,add,scan,dns,report,parse,draw,tree,help}
+  {db,discover,add,import,scan,enum,dns,report,view,diff,xsl,parse,draw,doctor,tree,help}
     db                  utilities for manual DB manipulations
-    add                 run a full port scan and add the output to DB
-    scan                run targeted Nmap scans against hosts and ports from DB
+    discover            Phase 1: discover alive hosts (Masscan TCP+UDP discovery ports or Nmap) and store in DB
+    add                 Phase 2: run a full port scan (TCP/UDP) and add open ports to DB
+    import              ingest old/external scans (Nmap XML, Masscan XML, dirs, globs, IP/port lists) into any DB
+    scan                Phase 3/4: run targeted Nmap service scans (TCP+UDP) and concluding top-N UDP scan
+    enum                run full incremental workflow: Phase 1 discovery -> Phase 2 sweep -> Phase 3 service/NSE -> Phase 4 top-N UDP -> merge
     dns                 map domain names from an input file to corresponding IP addresses from the DB
-    report              merge separate Nmap outputs into a single report (https://github.com/CBHue/nMap_Merger)
-    parse               parse raw Nmap XML reports by service names and print entries in format {service}://{host}:{port}}
-    draw                visualize Nmap XML reports (https://github.com/jor6PS/DrawNmap)
-    tree                show contents of the ~/.das/ directory using tree
+    report              losslessly merge separate Nmap XML outputs (TCP+UDP+IPv6) and derive HTML/nmap/gnmap reports
+    view                inspect Nmap XML results in a compact terminal table, per-port table, IP/port list, or JSON
+    diff                diff two Nmap XML scan sets (files, globs, or dirs) and emit delta XML
+    xsl                 manage the local XSLT stylesheet cache used for XML/HTML reports
+    parse               parse Nmap XML reports (TCP+UDP) by service names or extract unique open ports
+    draw                visualize Nmap XML reports (optional "draw" extra)
+    doctor              check environment readiness (scanner binaries, privileges, workspace, XSLT)
+    tree                show contents of the active workspace directory (<DAS_HOME>) using tree
     help                show builtin --help dialog of a selected port scanner
 
 options:
   -h, --help            show this help message and exit
   -db DB                DB name to work with
-
-Psst, hey buddy... Wanna do some organized p0r7 5c4nn1n6?
+  -home DIR             workspace directory for DBs and raw scans (overrides DAS_HOME; default: ~/.das)
 ```
 
 ## ToDo
