@@ -7,11 +7,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/snovvcrash/DivideAndScan/blob/main/pyproject.toml#L3"><img src="https://img.shields.io/badge/version-1.0.3-success" alt="version" /></a>
-  <a href="https://github.com/snovvcrash/DivideAndScan/search?l=python"><img src="https://img.shields.io/badge/python-3.9-blue?logo=python&logoColor=white" alt="python" /></a>
-  <a href="https://www.codacy.com/gh/snovvcrash/DivideAndScan/dashboard?utm_source=github.com&amp;utm_medium=referral&amp;utm_content=snovvcrash/DivideAndScan&amp;utm_campaign=Badge_Grade"><img src="https://app.codacy.com/project/badge/Grade/35f0bdfece9846d7aab3888b01642813" alt="codacy" /></a>
-  <a href="https://github.com/snovvcrash/DivideAndScan/actions/workflows/publish-to-pypi.yml"><img src="https://github.com/snovvcrash/DivideAndScan/actions/workflows/publish-to-pypi.yml/badge.svg" alt="pypi" /></a>
-  <a href="https://github.com/snovvcrash/DivideAndScan/actions/workflows/publish-to-docker-hub.yml"><img src="https://github.com/snovvcrash/DivideAndScan/actions/workflows/publish-to-docker-hub.yml/badge.svg" alt="docker" /></a>
+  <a href="https://github.com/dreizehnutters/DivideAndScan/blob/main/pyproject.toml#L3"><img src="https://img.shields.io/badge/version-1.1.0-success" alt="version" /></a>
+  <a href="https://github.com/dreizehnutters/DivideAndScan/search?l=python"><img src="https://img.shields.io/badge/python-3.9+-blue?logo=python&logoColor=white" alt="python" /></a>
+  <a href="https://github.com/dreizehnutters/DivideAndScan/actions/workflows/ci.yml"><img src="https://github.com/dreizehnutters/DivideAndScan/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
 </p>
 
 <div align="center">
@@ -26,11 +24,15 @@
 
 ---
 
-**D**ivide**A**nd**S**can is used to efficiently automate port scanning routine by splitting it into 3 phases:
+**D**ivide**A**nd**S**can is used to efficiently automate internal and external network port scanning by splitting it into incremental phases (with full **TCP + UDP** support):
 
-1. Discover open ports for a bunch of targets.
-2. Run Nmap individually for each target with version grabbing and NSE actions.
-3. Merge the results into a single Nmap report (different formats available).
+1. **Host Alive Discovery** (`discover`): probe targets with Masscan (IT + OT/ICS TCP & UDP discovery ports, no ICMP) or Nmap to identify reachable hosts.
+2. **Open Port Sweep** (`add`): discover open TCP & UDP ports on alive hosts with a fast port scanner and store them in TinyDB.
+3. **Targeted Service & NSE Scans** (`scan`): run Nmap individually per target with version detection, OS detection, and curated NSE scripts (`default`, `fast`, `slow` profiles or custom options).
+4. **Concluding Top-N UDP Scan** (`-udp-top 25` by default): conclude host enumeration with an Nmap UDP top-ports service scan (`-sUV --top-ports N`) and feed confirmed open UDP ports back into the DB.
+5. **Unified Report Merging & Diffing** (`report`, `diff`): losslessly merge separate TCP, UDP, and IPv6 Nmap XML outputs into a single ground-truth XML (maximizing service/CPE/NSE script detail across passes), derive unified `.nmap`, `.gnmap`, and `.html` reports directly from it, and optionally diff baseline vs. current scans for NmapView.
+
+You can run every phase independently or execute the entire incremental workflow end-to-end with `das enum`.
 
 For the 1st phase a *fast port scanner*\* is intended to be used, whose output is parsed and stored in a single file database ([TinyDB](https://github.com/msiemens/tinydb)). Next, during the 2nd phase individual Nmap scans are launched for each target with its set of open ports (multiprocessing is supported) according to the database data. Finally, in the 3rd phase separate Nmap outputs are merged into a single report in different formats (XML / HTML / simple text / grepable) with [nMap_Merger](https://github.com/CBHue/nMap_Merger). The visualization portion is provided by [DrawNmap](https://github.com/jor6PS/DrawNmap).
 
@@ -59,27 +61,13 @@ Potential use cases:
 
 ### Prerequisites
 
-To successfully *divide and scan* we need to get some good port scanning tools (in the examples below GitHub releases are grabbed via [eget](https://github.com/zyedidia/eget)).
+To successfully *divide and scan* install the core port scanning tools from your OS package manager:
 
-📑 **Note:** if you don't feel like messing with dependecies on your host OS, skip to the [Docker](#using-from-docker) part.
-
-#### [Nmap](https://github.com/nmap/nmap)
+#### [Nmap](https://github.com/nmap/nmap) & [Masscan](https://github.com/robertdavidgraham/masscan)
 
 ```bash
-sudo apt install nmap xsltproc -y
+sudo apt install nmap masscan xsltproc -y
 sudo nmap --script-updatedb
-```
-
-#### [Masscan](https://github.com/ivre/masscan)
-
-```bash
-pushd /tmp
-wget https://github.com/ivre/masscan/archive/refs/heads/master.zip -O masscan-master.zip
-unzip masscan-master.zip
-cd masscan-master
-make
-sudo make install
-popd && rm -rf /tmp/masscan-master*
 ```
 
 #### [RustScan](https://github.com/RustScan/RustScan)
@@ -124,54 +112,72 @@ sudo ln -sv /opt/pd/dnsx /usr/local/bin/dnsx
 
 ### Installation
 
-DivideAndScan is available on PyPI as `divideandscan`, though I recommend installing it from GitHub with [pipx](https://github.com/pipxproject/pipx) in order to always have the bleeding-edge version:
+Install directly from GitHub with [pipx](https://github.com/pypa/pipx):
 
 ```console
-~$ pipx install -f "git+https://github.com/snovvcrash/DivideAndScan.git"
-~$ das
+~$ pipx install -f "git+https://github.com/dreizehnutters/DivideAndScan.git"
+~$ das doctor
 ```
 
-There's also a [release](https://github.com/snovvcrash/DivideAndScan/releases/latest) packed with [shiv](https://github.com/linkedin/shiv) (large file size though):
+Or install from a local clone (add `[draw]` extra only if you want the optional Dash graph UI):
 
 ```console
-# shiv -e das.divideandscan:main -o das.pyz divideandscan
-~$ wget https://github.com/snovvcrash/DivideAndScan/releases/latest/download/das.pyz && chmod +x das.pyz
-~$ ./das.pyz
-```
-
-For debbugging purposes you can set up a dev environment with [poetry](https://github.com/python-poetry/poetry):
-
-```console
-~$ git clone --recurse-submodules https://github.com/snovvcrash/DivideAndScan
+~$ git clone https://github.com/dreizehnutters/DivideAndScan
 ~$ cd DivideAndScan
-~$ poetry install
-~$ poetry run das
+~$ pipx install .
+# Optional visualization extra:
+~$ pip install ".[draw]"
 ```
 
-📑 **Note:** DivideAndScan uses sudo to run all the port scanners, so it will ask for the password when scanning commands are invoked.
-
-### Using from Docker
-
-[![dockeri.co](https://dockeri.co/image/snovvcrash/divideandscan)](https://hub.docker.com/r/snovvcrash/divideandscan)
-
-You can run DivideAndScan in a Docker container as follows:
-
-```console
-~$ docker run --rm -it --name das -v ~/.das:/root/.das -v `pwd`:/app -p 8050:8050 snovvcrash/divideandscan
-```
-
-Since the tool requires some input data and produces some output data, you should specify your current working directory as the mount point at `/app` within the container. Also publishing port 8050 on host allows to access the [Dash](https://github.com/plotly/dash) app used for Nmap reports visualization.
-
-You may want to set an alias to make the base command shorter:
-
-```console
-~$ alias das='docker run --rm -it --name das -v ~/.das:/root/.das -v `pwd`:/app -p 8050:8050 snovvcrash/divideandscan'
-~$ das
-```
+📑 **Note:** DivideAndScan automatically skips `sudo` when already running as root, and restores `SUDO_UID:SUDO_GID` ownership on output files when invoked via `sudo`.
 
 ## How to Use
 
 ![how-to-use.png](https://user-images.githubusercontent.com/23141800/113610915-6fae9b80-9656-11eb-8b1a-db503dd43861.png)
+
+### Incremental Workflow (`enum` / step-by-step)
+
+Run the complete incremental methodology (host discovery → open port sweep on alive hosts → full service/NSE scan → concluding top-N UDP scan → merged report) in a single command:
+
+```console
+# Check binaries, privileges, workspace, and XSLT readiness
+~$ das doctor
+
+# Isolate an engagement inside a client folder (-home or DAS_HOME)
+~$ das -home ./client-a/.das -db corp enum 10.10.0.0/24 -exclude 10.10.0.1,10.10.0.254 --dry-run
+
+# Host discovery only (--check)
+~$ das -db corp enum 10.10.0.0/24 --check --rate 100
+
+# Full 4-phase incremental scan (fast profile + curated IT/OT NSE + top-25 UDP conclusion)
+~$ das -db corp enum 10.10.0.0/24 --rate 100 -exclude-file exclude.txt -o ./results -parallel -proc 4
+
+# Slow/stealthy profile with top-100 UDP conclusion
+~$ das -db corp enum hosts.txt -profile slow -udp-top 100 -o ./results
+
+# Step-by-step incremental execution
+~$ das -db corp discover 10.10.0.0/24 -rate 100
+~$ das -db corp discover -show
+~$ das -db corp add -alive masscan '--rate 100 -p1-49151 --wait 5'
+~$ das -db corp scan -hosts all -profile fast -udp-top 25 -parallel -oA report
+
+# Ingest old/external scans (Nmap XML, Masscan XML, dirs, globs, or IP/port lists) into any DB at any point
+~$ das -db corp import ./old-scan-dir/ extra_udp.xml
+
+# Terminal summary table, per-port table, or JSON
+~$ das view ./results/ --open --no-tcpwrapped
+~$ das view ./results/ --by-port
+
+# Diff baseline vs. retest scan sets
+~$ das diff ./baseline/ ./retest/ --mode removed -o improvements.xml
+
+# Cache XSLT stylesheet locally for HTML reports (optional SHA-256 verification)
+~$ das xsl --update
+~$ das xsl --show
+
+# Extract comma-separated unique open ports from any XML results directory
+~$ das parse --ports -dir ./results/scan-10_10_0_0-24-123456 -raw
+```
 
 ### 1. Filling the DB
 

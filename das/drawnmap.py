@@ -1,260 +1,182 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-# Shamelessly copy-pasted from: https://github.com/jor6PS/DrawNmap/blob/main/DrawNmap.py
-# All credits to: https://github.com/jor6PS
+# Inspired by: https://github.com/jor6PS/DrawNmap
+# Rewritten to use das.merge directly (no external git submodule, no remote CDN CSS).
 
-import os
 import sys
-import subprocess
-from uuid import uuid4
-from pathlib import Path
 
-import pandas as pd
-import networkx as nx
-import plotly.graph_objects as go
-from dash import dash, html, dcc, Input, Output, callback_context
-
-from das.common import XML_REPORTS, Logger
-
-logger = Logger()
-
-######################### PASS THE CSS INTO DASH ########################
-app = dash.Dash(
-	__name__,
-	external_stylesheets=[
-		'https://codepen.io/chriddyp/pen/bWLwgP.css'
-	]
-)
-
-################### CONVERT XML TO CSV ###################
-filename = f'/tmp/{uuid4()}.csv'
-for xml in XML_REPORTS:
-	if subprocess.call([sys.executable, (Path(__file__) / '../Nmap-XML-to-CSV/nmap_xml_parser.py').resolve(), '-f', xml, '-csv', filename], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT) == 0:
-		logger.print_success(f'Updated {filename} with {xml} data')
-	else:
-		logger.print_error(f'Failed processing {xml}')
-
-with open(filename, 'r') as f:
-	data = f.read().splitlines()
-
-header = data[0]
-data = data[1:]
-commas_count = header.count(',')
-
-valid = []
-for line in data:
-	if line.count(',') == commas_count-1 and any(pat in line for pat in ('tcp,', 'udp,')):
-		line = line.replace('"', '')
-		valid.append(line)
-	else:
-		#logger.print_warning(f'Removed broken line from CSV: "{line}"')
-		continue
-
-with open(filename, 'w') as f:
-	f.write(header + '\n')
-	for line in valid:
-		f.write(line + '\n')
-
-################### CREATE DATAFRAME FROM CSV ###################
-
-df = pd.read_csv(filename, delimiter=',')
-df['Port'] = df['Port'].astype(int)
-
-# Remove duplicated in second loop
-df = df.drop_duplicates(subset=['IP', 'Port'])
-
-# Extract all ports in a list
-all_ports =  df['Port'].tolist()
-all_ports = sorted(set(all_ports))
+import das.common
+from das.common import Logger
+from das.merge import MergeOptions, resolve_xml_inputs, merge_xml_files, _primary_os_name, _format_service_version
 
 
-################### PREPARE GRAPH ###################
-def network_graph(dataframe):
-	# Group repeated IPs and common elements as ports, services....
-	groupby_column = 'IP'
-	aggregate_port = 'Port'
-	aggregate_service = 'Service'
-	aggregate_host = 'Host'
-	aggregate_os = 'OS'
-	aggregate_product = 'Product'
+def build_records_from_xml(xml_inputs):
+	"""Extract host/port records directly from Nmap XML files using das.merge (pure Python)."""
+	files = resolve_xml_inputs(xml_inputs)
+	merged, _ = merge_xml_files(files, MergeOptions(open_only=True))
+	rows = []
+	for host in merged.sorted_hosts():
+		hostname = host.primary_hostname()
+		os_name = _primary_os_name(host.os_elem)
+		for (_, port), prec in sorted(host.ports.items(), key=lambda x: (x[0][1], x[0][0])):
+			svc_name = prec.service.attrib.get('name', '') if prec.service is not None else ''
+			product = _format_service_version(prec.service) if prec.service is not None else ''
+			rows.append({
+				'IP': host.ip,
+				'Host': hostname,
+				'OS': os_name,
+				'Proto': prec.protocol,
+				'Port': int(port),
+				'Service': svc_name,
+				'Product': product,
+			})
+	return rows
 
-	agg_df = dataframe.groupby('IP').aggregate({aggregate_port: list, aggregate_service: list,aggregate_host: list, aggregate_os: list, aggregate_product: list})
-	df_alias = dataframe.drop(columns=[aggregate_port,aggregate_service,aggregate_host,aggregate_os,aggregate_product]).set_index(groupby_column)
 
-	df = agg_df.join(df_alias).reset_index(groupby_column).drop_duplicates(groupby_column).reset_index(drop=True)
+def run_server(host='localhost'):
+	"""Launch the local Dash network visualization app (requires optional 'draw' extras)."""
+	logger = Logger()
+	try:
+		import pandas as pd
+		import networkx as nx
+		import plotly.graph_objects as go
+		from dash import Dash, html, dcc, Input, Output, callback_context
+	except ModuleNotFoundError as exc:
+		logger.print_error(f'Missing optional visualization dependency ({exc.name}). Install with: pip install "divideandscan[draw]"')
+		sys.exit(1)
 
-	# Create a column with the subnet, structure 192.168.1.X 
-	subnet_ips = []
-	for ip in df['IP']:
-		subnet_ips.append(ip[:ip.rfind('.')])
-	df['Subnet'] = subnet_ips
+	rows = build_records_from_xml(das.common.XML_REPORTS)
+	if not rows:
+		logger.print_error('No open ports found in the provided Nmap XML report(s)')
+		return
 
-	# EXTRACT NODES AND EDGES FROM DATAFRAME
-	G = nx.from_pandas_edgelist(df, 'Subnet', 'IP', ['Host','OS','Proto','Port','Service','Product','Service FP','NSE Script ID','NSE Script Output','Notes'])
-	nx.set_node_attributes(G, df.set_index('IP')['Port'].to_dict(), 'Port')
-	nx.set_node_attributes(G, df.set_index('IP')['Service'].to_dict(), 'Service')
+	df = pd.DataFrame(rows).drop_duplicates(subset=['IP', 'Proto', 'Port'])
+	all_ports = sorted(set(df['Port'].tolist()))
 
-	# get a x,y position for each node
-	pos = nx.layout.spring_layout(G)
+	def network_graph(dataframe):
+		if dataframe.empty:
+			return go.Figure()
 
-	for node in G.nodes:
-		G.nodes[node]['pos'] = list(pos[node])
+		agg_df = dataframe.groupby('IP').agg({
+			'Port': list,
+			'Proto': list,
+			'Service': list,
+			'Host': 'first',
+			'OS': 'first',
+			'Product': list,
+		}).reset_index()
 
-	pos=nx.get_node_attributes(G,'pos')
+		agg_df['Subnet'] = [ip[:ip.rfind('.')] if '.' in ip else ip.split(':')[0] for ip in agg_df['IP']]
+		G = nx.from_pandas_edgelist(agg_df, 'Subnet', 'IP')
+		nx.set_node_attributes(G, agg_df.set_index('IP')['Port'].to_dict(), 'Port')
+		nx.set_node_attributes(G, agg_df.set_index('IP')['Proto'].to_dict(), 'Proto')
+		nx.set_node_attributes(G, agg_df.set_index('IP')['Service'].to_dict(), 'Service')
 
-	dmin=1
-	ncenter=0
-	for n in pos:
-		x,y=pos[n]
-		d=(x-0.5)**2+(y-0.5)**2
-		if d<dmin:
-			ncenter=n
-			dmin=d
+		pos = nx.layout.spring_layout(G)
+		edge_x, edge_y = [], []
+		for u, v in G.edges():
+			x0, y0 = pos[u]
+			x1, y1 = pos[v]
+			edge_x.extend([x0, x1, None])
+			edge_y.extend([y0, y1, None])
 
-	# Create Edges
-	edge_trace = go.Scatter(
-		x=[],
-		y=[],
-		line=dict(width=0.5,color='#888'),
-		hoverinfo='none',
-		mode='lines')
+		edge_trace = go.Scatter(x=edge_x, y=edge_y, line=dict(width=0.5, color='#888'), hoverinfo='none', mode='lines')
 
-	for edge in G.edges():
-		x0, y0 = G.nodes[edge[0]]['pos']
-		x1, y1 = G.nodes[edge[1]]['pos']
-		edge_trace['x'] += tuple([x0, x1, None])
-		edge_trace['y'] += tuple([y0, y1, None])
+		node_x, node_y, node_text, hover_texts, colors = [], [], [], [], []
+		for node in G.nodes():
+			x, y = pos[node]
+			node_x.append(x)
+			node_y.append(y)
+			node_text.append(node)
+			ports = G.nodes[node].get('Port')
+			if ports is not None:
+				protos = G.nodes[node].get('Proto', [])
+				services = G.nodes[node].get('Service', [])
+				entries = [f'{p}/{pr} ({s})' for p, pr, s in zip(ports, protos, services)]
+				hover_texts.append('<br>'.join(entries))
+				colors.append(len(ports))
+			else:
+				hover_texts.append('')
+				colors.append(0)
 
-	# Create nodes with info (IP, Ports, Color, Size...)
-	node_trace = go.Scatter(
-		x=[],
-		y=[],
-		text=[],
-		mode='markers+text',
-		textposition='bottom center',
-		hoverinfo='text',
-		hovertext=[],
-		marker=dict(
-			showscale=True,
-			# 'aggrnyl', 'agsunset', 'algae', 'amp', 'armyrose', 'balance',
-			# 'blackbody', 'bluered', 'blues', 'blugrn', 'bluyl', 'brbg',
-			# 'brwnyl', 'bugn', 'bupu', 'burg', 'burgyl', 'cividis', 'curl',
-			# 'darkmint', 'deep', 'delta', 'dense', 'earth', 'edge', 'electric',
-			# 'emrld', 'fall', 'geyser', 'gnbu', 'gray', 'greens', 'greys',
-			# 'haline', 'hot', 'hsv', 'ice', 'icefire', 'inferno', 'jet',
-			# 'magenta', 'magma', 'matter', 'mint', 'mrybm', 'mygbm', 'oranges',
-			# 'orrd', 'oryel', 'oxy', 'peach', 'phase', 'picnic', 'pinkyl',
-			# 'piyg', 'plasma', 'plotly3', 'portland', 'prgn', 'pubu', 'pubugn',
-			# 'puor', 'purd', 'purp', 'purples', 'purpor', 'rainbow', 'rdbu',
-			# 'rdgy', 'rdpu', 'rdylbu', 'rdylgn', 'redor', 'reds', 'solar',
-			# 'spectral', 'speed', 'sunset', 'sunsetdark', 'teal', 'tealgrn',
-			# 'tealrose', 'tempo', 'temps', 'thermal', 'tropic', 'turbid',
-			# 'turbo', 'twilight', 'viridis', 'ylgn', 'ylgnbu', 'ylorbr',
-			# 'yylorrd'
-			colorscale='redor',
-			color=[],
-			size=13,
-			colorbar=dict(
-				thickness=10,
-				title='Port Number',
-				xanchor='left',
-				titleside='right'
+		node_trace = go.Scatter(
+			x=node_x,
+			y=node_y,
+			text=node_text,
+			mode='markers+text',
+			textposition='bottom center',
+			hoverinfo='text',
+			hovertext=hover_texts,
+			marker=dict(
+				showscale=True,
+				colorscale='redor',
+				color=colors,
+				size=13,
+				colorbar=dict(thickness=10, title='Open Ports', xanchor='left'),
+				line_width=2,
 			),
-			line_width=2)
 		)
 
-	index = 0
-	len_nports = []
-	len_nports_excp = []
-	for node in G.nodes():
-		x, y = G.nodes[node]['pos']
-		node_trace['x'] += tuple([x])
-		node_trace['y'] += tuple([y])
-		if G.nodes[node].get('Port') != None:
-			hovertext = str(G.nodes[node]['Port']) + '<br>' + str(G.nodes[node]['Service'])
-			node_trace['hovertext'] += tuple([hovertext])
-			len_nports.append(len(G.nodes[node]['Port']))
-			len_nports_excp.append(len(G.nodes[node]['Port']))
+		return go.Figure(
+			data=[edge_trace, node_trace],
+			layout=go.Layout(
+				title='Network Graph',
+				showlegend=False,
+				hovermode='closest',
+				margin=dict(b=20, l=5, r=5, t=40),
+				xaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
+				yaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
+			),
+		)
+
+	# Local-only Dash app (no external CDN stylesheets)
+	app = Dash(__name__)
+	app.layout = html.Div(
+		style={'display': 'flex', 'fontFamily': 'sans-serif', 'padding': '12px', 'gap': '16px'},
+		children=[
+			html.Div(
+				style={'minWidth': '140px', 'maxHeight': '90vh', 'overflowY': 'auto'},
+				children=[
+					html.H3('OPEN PORTS'),
+					dcc.Checklist(['All'], [], id='all-checklist'),
+					dcc.Checklist(all_ports, value=[], id='port-checklist'),
+				],
+			),
+			html.Div(
+				style={'flex': '1'},
+				children=[
+					html.H3('NETWORK DIAGRAM'),
+					dcc.Graph(id='Graph', figure=network_graph(df)),
+				],
+			),
+		],
+	)
+
+	@app.callback(
+		Output('port-checklist', 'value'),
+		Output('all-checklist', 'value'),
+		Input('port-checklist', 'value'),
+		Input('all-checklist', 'value'),
+	)
+	def sync_checklists(ports_selected, all_selected):
+		ctx = callback_context
+		if not ctx.triggered:
+			return ports_selected, all_selected
+		input_id = ctx.triggered[0]['prop_id'].split('.')[0]
+		if input_id == 'port-checklist':
+			all_selected = ['All'] if set(ports_selected) == set(all_ports) else []
 		else:
-			hovertext = ''
-			node_trace['hovertext'] += tuple([hovertext])
-			len_nports.append(0)
-			len_nports_excp.append(3)
-		text = node
-		node_trace['text'] += tuple([text])
-		index = index + 1
+			ports_selected = all_ports if all_selected else []
+		return ports_selected, all_selected
 
-	node_trace.marker.color = len_nports
-	# node_trace.marker.size = [i * 10 for i in len_nports_excp]
+	@app.callback(Output('Graph', 'figure'), Input('port-checklist', 'value'))
+	def update_figure(value):
+		if not value:
+			return network_graph(df)
+		return network_graph(df[df['Port'].isin(value)])
 
-	# Create the figure values
-	fig = go.Figure(data=[edge_trace, node_trace],
-				 layout=go.Layout(
-					title='<br>Network Graph',
-					titlefont=dict(size=16),
-					showlegend=False,
-					hovermode='closest',
-					margin=dict(b=20,l=5,r=5,t=40),
-					annotations=[ dict(
-						showarrow=False,
-						xref='paper', yref='paper',
-						x=0.005, y=-0.002 ) ],
-					xaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
-					yaxis=dict(showgrid=False, zeroline=False, showticklabels=False)))
-
-	return(fig)
-
-
-app.layout = html.Div(children=[
-	html.Div(children=[
-		html.H3('OPEN PORTS'),
-		dcc.Checklist(['All'], [], id='all-checklist'),
-		dcc.Checklist(all_ports, value=[],id='port-checklist'),
-		html.Br(),
-	], className='one columns'),
-	html.Div(children=[
-		html.H3('NETWORK DIAGRAM'),
-		dcc.Graph(id='Graph',figure=network_graph(df)),
-		html.Br(),
-	], className='ten columns'),
-], className='row')
-
-
-# Callback for adding the all check
-@app.callback(
-	Output('port-checklist', 'value'),
-	Output('all-checklist', 'value'),
-	Input('port-checklist', 'value'),
-	Input('all-checklist', 'value'),
-)
-def sync_checklists(ports_selected, all_selected):
-	ctx = callback_context
-	input_id = ctx.triggered[0]['prop_id'].split('.')[0]
-	if input_id == 'port-checklist':
-		all_selected = ['All'] if set(ports_selected) == set(all_ports) else []    
+	if hasattr(app, 'run'):
+		app.run(host=host, debug=False)
 	else:
-		ports_selected = all_ports if all_selected else []
-	return ports_selected, all_selected
-
-
-# Callback to update the graph according to the checklist
-@app.callback(
-	Output('Graph', 'figure'),
-	Input('port-checklist', 'value')
-)
-def update_figure(value):
-	ctx = callback_context
-	filter_df = pd.DataFrame()
-	if not value:
-		return network_graph(df)
-	else:
-		for port in ctx.triggered[0]['value']:
-				filter_df = pd.concat([filter_df, pd.DataFrame.from_records(df[df['Port'] == port])])
-		return network_graph(filter_df)
-
-
-def run_server(host):
-	app.run_server(host=host, debug=False)
-	logger.print_info(f'Deleting {filename}')
-	os.remove(filename)
+		app.run_server(host=host, debug=False)

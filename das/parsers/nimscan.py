@@ -1,4 +1,8 @@
+import re
+
 from das.parsers import IAddPortscanOutput
+
+_ANSI_RE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
 
 
 class AddPortscanOutput(IAddPortscanOutput):
@@ -11,21 +15,21 @@ class AddPortscanOutput(IAddPortscanOutput):
 		:return: a pair of values (portscan raw output filename, number of hosts added to DB)
 		:rtype: tuple
 		"""
-		items, hosts = [], set()
+		items = []
 		for line in self.portscan_raw:
+			clean = _ANSI_RE.sub('', line)
+			if '==>' not in clean:
+				continue
 			try:
-				ip, port = line.split('==>')[1].split()[0].split(':')
-				# Get rid of ANSII color symbols
-				ip = ''.join([i if 48 <= ord(i) <= 57 or ord(i) == 46 else '' for i in ip])
-				ip = ip.strip('0')
-				port = port.split('[')[0]
-				port = ''.join([i if 48 <= ord(i) <= 57 else '' for i in port])
+				target_part = clean.split('==>', 1)[1].split()[0]
+				ip, port_raw = target_part.split(':', 1)
+				ip = ip.strip()
+				port = port_raw.split('[', 1)[0].strip()
+				port_int = int(port)
 			except Exception:
-				pass
-			else:
-				items.append({'ip': ip, 'port': int(port), 'domains': []})
-				hosts.add(ip)
+				continue
+			if ip:
+				items.append({'ip': ip, 'port': port_int, 'proto': 'tcp', 'domains': []})
 
-		self.db.insert_multiple(items)
-
-		return (self.portscan_out, len(hosts))
+		num_hosts = self.save_items(items, source='nimscan')
+		return (self.portscan_out, num_hosts)

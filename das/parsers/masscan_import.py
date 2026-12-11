@@ -1,28 +1,34 @@
+from das.common import normalize_proto, parse_xml_open_ports
 from das.parsers import IAddPortscanOutput
 
 
 class AddPortscanOutput(IAddPortscanOutput):
-	"""Child class for processing Masscan output (import)."""
+	"""Child class for processing Masscan output (import: grepable/list or XML)."""
 
 	def parse(self):
 		"""
-		Masscan (import) raw output parser.
+		Masscan (import) raw output parser (supports both TCP and UDP).
 
 		:return: a pair of values (portscan raw output filename, number of hosts added to DB)
 		:rtype: tuple
 		"""
-		items, hosts = [], set()
+		stripped = self.portscan_content.lstrip()
+		if stripped.startswith('<?xml') or stripped.startswith('<nmaprun'):
+			_, items = parse_xml_open_ports(self.portscan_out)
+			num_hosts = self.save_items(items, source='masscan_import')
+			return (self.portscan_out, num_hosts)
+
+		items = []
 		for line in self.portscan_raw:
 			try:
-				ip = line.split()[3]
-				port, _, proto = line.split()[-1].split('/')[0:3]
+				parts = line.split()
+				ip = parts[3]
+				port, _, proto = parts[-1].split('/')[0:3]
+				proto = normalize_proto(proto)
 			except Exception:
-				pass
-			else:
-				if proto == 'tcp':
-					items.append({'ip': ip, 'port': int(port), 'domains': []})
-					hosts.add(ip)
+				continue
+			if proto in ('tcp', 'udp'):
+				items.append({'ip': ip, 'port': int(port), 'proto': proto, 'domains': []})
 
-		self.db.insert_multiple(items)
-
-		return (self.portscan_out, len(hosts))
+		num_hosts = self.save_items(items, source='masscan_import')
+		return (self.portscan_out, num_hosts)

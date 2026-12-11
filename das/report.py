@@ -1,274 +1,216 @@
 #!/usr/bin/env python3
 
-# Based on: https://github.com/CBHue/nMap_Merger
-# Original author: Hue B. Solutions LLC, CBHue
-
-import os
-import socket
+import shutil
+import subprocess
 from pathlib import Path
 from collections import namedtuple
-from xml.etree.ElementTree import SubElement
 
-import defusedxml.ElementTree as ET
-from netaddr import IPNetwork
-from tinydb import TinyDB, Query
+from tinydb import TinyDB
 
-from das.common import Logger
+from das.common import (
+	Logger,
+	das_home,
+	extract_host_from_stem,
+	extract_port_from_stem,
+	report_stem_proto,
+	sort_report_paths,
+	parse_ports_filter,
+	expand_hosts_spec,
+	restore_sudo_ownership,
+	resolve_xsl_path,
+	xsl_href_for_xml,
+)
+from das.merge import MergeOptions, merge_xml_files
 
 
 class NmapMerger:
-	"""Class for merging separate Nmap outputs into a single report in different formats."""
+	"""
+	Merges separate Nmap XML outputs into a single lossless XML ground truth
+	(via das.merge) and derives HTML, grepable (.gnmap), and human-readable (.nmap)
+	reports directly from that unified XML model.
+	"""
 
-	def __init__(self, db_path, hosts, ports, dns, output=None):
+	def __init__(
+		self,
+		db_path,
+		hosts,
+		ports,
+		dns=False,
+		output=None,
+		proto='all',
+		merge_options=None,
+		xsl=None,
+	):
 		"""
 		Constructor.
 
-		:param db_path: a TinyDB database file path
-		:type db_path: str
-		:param hosts: a string with comma-separated Nmap reports (ip-like filenames) to merge ("all" for all the reports in Nmap directory with host-like filenames)
-		:type hosts: str
-		:param ports: a string with comma-separated Nmap reports (port-like filenames) to merge ("all" for all the reports in Nmap directory with port-like filenames)
-		:type ports: str
-		:param output: dictionary containing output type information and desired output filename
-		:type output: dict
-		:return: class object
-		:rtype: das.report.NmapMerger
+		:param db_path: a TinyDB database file path (or DB name)
+		:param hosts: comma-separated IPs/CIDRs, filename, or "all"
+		:param ports: comma-separated ports, filename, or "all"
+		:param dns: inject domain names from DB into merged XML <hostnames>
+		:param output: dict mapping format ('oA', 'oX', 'oN', 'oG') to filename prefix
+		:param proto: protocol filter ('all', 'tcp', 'udp', 'sctp')
+		:param merge_options: optional MergeOptions for filtering (--open, --no-tcpwrapped, etc.)
+		:param xsl: optional local XSLT stylesheet path (defaults to NmapView.xsl cache / system fallback)
 		"""
+		self.xsl = xsl
+		self.output = None
 		if output:
 			for fmt, name in output.items():
 				if name:
 					Report = namedtuple('Report', 'format filename')
 					self.output = Report(fmt, name)
-		else:
-			self.output = None
+					break
 
 		self.dns = dns
-		if dns:
+		self.proto = proto
+		self.ip_domains_dict = {}
+		if dns and Path(db_path).exists():
 			self.db = TinyDB(db_path)
-			self.ip_domains_dict = {}
 			for item in self.db.all():
-				self.ip_domains_dict[item['ip']] = item['domains']
+				self.ip_domains_dict[item['ip']] = item.get('domains', [])
+
+		self.merge_options = merge_options or MergeOptions()
+		if self.dns and self.ip_domains_dict:
+			self.merge_options.dns_map = self.ip_domains_dict
+		if proto != 'all' and self.merge_options.protocols is None:
+			self.merge_options.protocols = {proto}
 
 		db_name = Path(db_path).stem
-		P = (Path.home() / '.das' / f'nmap_{db_name}').glob('*.*')
-		P = list(P)
+		nmap_dir = das_home() / f'nmap_{db_name}'
+		all_files = list(nmap_dir.glob('*.*')) if nmap_dir.exists() else []
+		self.nmap_reports = set()
 
 		if hosts:
-			try:
-				if Path(hosts).exists():
-					with open(hosts, 'r') as fd:
-						hosts = ','.join(i.strip() for i in fd.read().splitlines())
-			except OSError:  # catching [Errno 36] File name too long
-				pass
-
 			if hosts == 'all':
-				self.nmap_reports = {x for x in P if not x.stem.startswith('port')}
+				candidates = {x for x in all_files if extract_port_from_stem(x.stem) is None}
 			else:
-				hosts = hosts.split(',')
-				hosts = [IPNetwork(h) for h in hosts]
-				hosts = [str(ip) for ip_obj in hosts for ip in ip_obj]
-				self.nmap_reports = {x for h in hosts for x in P if h == x.stem}
+				host_set = set(expand_hosts_spec(hosts))
+				candidates = {
+					x for x in all_files
+					if extract_port_from_stem(x.stem) is None and extract_host_from_stem(x.stem) in host_set
+				}
+
+			# Keep all host XMLs when filtering by protocol inside merge_options,
+			# because a single <ip>.xml can contain both TCP and UDP ports!
+			if proto != 'all':
+				# Still narrow non-XML legacy files by stem if needed, but keep all XMLs for accurate protocol slicing
+				candidates = {
+					x for x in candidates
+					if x.suffix == '.xml' or report_stem_proto(x.stem) == proto
+				}
+			self.nmap_reports = candidates
 
 		elif ports:
 			try:
-				if Path(ports).exists():
-					with open(ports, 'r') as fd:
-						ports = ','.join(i.strip() for i in fd.read().splitlines())
-			except OSError:  # catching [Errno 36] File name too long
+				if len(ports) < 255 and Path(ports).is_file():
+					with open(ports, 'r', encoding='utf-8') as fd:
+						ports = ','.join(i.strip() for i in fd.read().splitlines() if i.strip())
+			except OSError:
 				pass
 
 			if ports == 'all':
-				self.nmap_reports = {x for x in P if x.stem.startswith('port')}
+				candidates = {x for x in all_files if extract_port_from_stem(x.stem) is not None}
+				if proto != 'all':
+					candidates = {x for x in candidates if extract_port_from_stem(x.stem)[0] == proto}
 			else:
-				ports = ports.split(',')
-				self.nmap_reports = {x for p in ports for x in P if f'port{p}' == x.stem}
+				target_ports = parse_ports_filter(ports, proto_filter=proto)
+				candidates = {
+					x for x in all_files
+					if extract_port_from_stem(x.stem) in target_ports
+				}
+			self.nmap_reports = candidates
+
+	def _xml_files(self):
+		return sort_report_paths([r for r in self.nmap_reports if r.suffix == '.xml'])
 
 	def xml_to_html(self, merged_xml):
-		"""
-		Convert merged Nmap XML report to HTML report.
-
-		:param merged_xml: merged Nmap XML report filename
-		:type merged_xml: str
-		"""
-		xsltproc = Path('/usr/bin/xsltproc')
-		if xsltproc.exists():
-			merged_html = f'{self.output.filename}.html'
-			command = f'{str(xsltproc)} {merged_xml} -o {merged_html}'
-			os.system(command)
-			P = Path.cwd() / merged_html
-			if P.exists():
-				Logger.print_success(f'Merged HTML report -> {P.resolve()}')
-		else:
+		"""Convert merged Nmap XML report to HTML via xsltproc."""
+		xsltproc = shutil.which('xsltproc') or '/usr/bin/xsltproc'
+		if not Path(xsltproc).exists():
 			Logger.print_error(f'{xsltproc}: binary does not exist, install with "sudo apt install xsltproc -y"')
+			return
+
+		xsl_path, source = resolve_xsl_path(self.xsl)
+		merged_html = f'{self.output.filename}.html'
+
+		if xsl_path is not None:
+			if source == 'system':
+				Logger.print_warning('No cached XSLT stylesheet; falling back to system nmap.xsl (run "das xsl --update" to cache default stylesheet)')
+			else:
+				Logger.print_info(f'Rendering HTML with XSLT ({source}) -> {xsl_path}')
+			cmd = [xsltproc, str(xsl_path), str(merged_xml), '-o', str(merged_html)]
+		else:
+			Logger.print_warning('No local XSLT stylesheet found; run "das xsl --update" to fetch stylesheet')
+			cmd = [xsltproc, str(merged_xml), '-o', str(merged_html)]
+
+		subprocess.run(cmd, check=False)
+		p = Path(merged_html)
+		if p.exists():
+			restore_sudo_ownership(p)
+			Logger.print_success(f'Merged HTML report -> {p.resolve()}')
 
 	def show(self):
-		"""Print raw Nmap reports in simple text format."""
-		text_reports = [r for r in self.nmap_reports if r.suffix == '.nmap']
+		"""Print unified merged Nmap report derived from XML ground truth (falling back to raw .nmap files)."""
+		xml_files = self._xml_files()
+		if xml_files:
+			merged, stats = merge_xml_files(xml_files, self.merge_options)
+			Logger.print_info(stats.summary())
+			print(merged.to_nmap_text())
+			return
+
+		text_reports = sort_report_paths([r for r in self.nmap_reports if r.suffix == '.nmap'])
 		total_reports = len(text_reports)
 		Logger.print_info(f'Total reports -> {total_reports}')
-
-		try:
-			sorted_reports = [str(r) for r in sorted(text_reports, key=lambda x: socket.inet_aton(x.stem))]
-		except OSError:
-			sorted_reports = [str(r) for r in sorted(text_reports)]
-
-		i = 1
-		for report in sorted_reports:
-			Logger.print_separator(report, prefix=f'{i}/{total_reports}')
-			os.system(f'cat {report}')
-			i += 1
+		for i, report in enumerate(text_reports, 1):
+			Logger.print_separator(str(report), prefix=f'{i}/{total_reports}')
+			with open(report, 'r', encoding='utf-8', errors='replace') as fd:
+				print(fd.read())
 
 	def generate(self):
-		"""Perform all the steps needed to generate a single Nmap report."""
+		"""
+		Build the lossless merged XML ground truth and derive requested formats:
+		  - oX: .xml + .html
+		  - oN: .nmap (derived cleanly from merged XML)
+		  - oG: .gnmap (derived cleanly from merged XML)
+		  - oA: all formats (.xml, .html, .nmap, .gnmap)
+		"""
+		if not self.output:
+			Logger.print_error('No output format specified')
+			return
+
+		xml_reports = self._xml_files()
+		if not xml_reports:
+			Logger.print_error('No XML reports that meet the search criteria')
+			return
+
+		merged, stats = merge_xml_files(xml_reports, self.merge_options)
+		if stats.files_loaded == 0:
+			Logger.print_error('No valid Nmap XML reports found to merge')
+			return
+
+		Logger.print_info(stats.summary())
+		if stats.files_skipped:
+			Logger.print_warning(f'Skipped {stats.files_skipped} empty or unreadable XML report(s)')
+
+		out_base = Path(self.output.filename)
+		out_base.parent.mkdir(parents=True, exist_ok=True)
+
 		if self.output.format in ('oX', 'oA'):
-			merged_xml = f'{self.output.filename}.xml'
-			for report in self.nmap_reports:
-				if report.suffix == '.xml':
-					d = self.get_header_dict(report)
-					self.add_header(merged_xml, d)
-					break
-
-			Logger.print_info(f'Merging {len([r for r in self.nmap_reports if r.suffix == ".xml"])} XML reports')
-
-			host_num = 0
-			for report in self.nmap_reports:
-				if report.suffix == '.xml':
-					Logger.print_info(f'Processing XML report -> {report}')
-					n = self.merge_nmap(report, merged_xml)
-					host_num = host_num + n
-
-			P = Path.cwd() / merged_xml
-			if P.exists():
-				Logger.print_success(f'Merged XML report -> {P.resolve()}')
-
-			self.add_footer(merged_xml, host_num)
-			self.xml_to_html(merged_xml)
+			merged_xml = Path(f'{self.output.filename}.xml')
+			merged.to_xml_file(merged_xml, xsl_href=xsl_href_for_xml(self.xsl))
+			restore_sudo_ownership(merged_xml)
+			Logger.print_success(f'Merged XML report -> {merged_xml.resolve()}')
+			self.xml_to_html(str(merged_xml))
 
 		if self.output.format in ('oN', 'oA'):
-			text_reports = [r for r in self.nmap_reports if r.suffix == '.nmap']
-
-			try:
-				sorted_reports = ' '.join(str(r) for r in sorted(text_reports, key=lambda x: socket.inet_aton(x.stem)))
-			except OSError:
-				sorted_reports = ' '.join(str(r) for r in sorted(text_reports))
-
-			if sorted_reports:
-				merged_text = f'{self.output.filename}.nmap'
-				os.system(f'cat {sorted_reports} > {merged_text}')
-				P = Path.cwd() / merged_text
-				if P.exists():
-					Logger.print_success(f'Merged simple text report -> {P.resolve()}')
-			else:
-				Logger.print_error('No reports that meet the search criteria')
+			merged_text = Path(f'{self.output.filename}.nmap')
+			merged_text.write_text(merged.to_nmap_text(), encoding='utf-8')
+			restore_sudo_ownership(merged_text)
+			Logger.print_success(f'Merged simple text report -> {merged_text.resolve()}')
 
 		if self.output.format in ('oG', 'oA'):
-			grepable_reports = [r for r in self.nmap_reports if r.suffix == '.gnmap']
-
-			try:
-				sorted_reports = ' '.join(str(r) for r in sorted(grepable_reports, key=lambda x: socket.inet_aton(x.stem)))
-			except OSError:
-				sorted_reports = ' '.join(str(r) for r in sorted(grepable_reports))
-
-			if sorted_reports:
-				merged_grepable = f'{self.output.filename}.gnmap'
-				os.system(f'cat {sorted_reports} > {merged_grepable}')
-				P = Path.cwd() / merged_grepable
-				if P.exists():
-					Logger.print_success(f'Merged grepable report -> {P.resolve()}')
-			else:
-				Logger.print_error('No reports that meet the search criteria')
-
-	@staticmethod
-	def get_header_dict(xml_report):
-		"""
-		Extract metadata from XML header of a raw Nmap XML report.
-
-		:param xml_report: raw Nmap XML report filename
-		:type xml_report: pathlib.PosixPath
-		:return: a dictionary containing XML metadata
-		:rtype: dict
-		"""
-		tree = ET.parse(xml_report)
-		root = tree.getroot()
-		nmaprun = root.attrib
-		scaninfo = root.find('scaninfo').attrib
-		merged = {**nmaprun, **scaninfo}
-
-		d = {}
-		for key, value in merged.items():
-			d[key] = value.replace('"', '&quot;')
-
-		return d
-
-	@staticmethod
-	def add_header(merged_xml, d):
-		"""
-		Add XML header to the intermediate merged Nmap XML report.
-
-		:param merged_xml: intermediate merged Nmap XML report filename
-		:type merged_xml: str
-		:param d: dictionary containing XML metadata
-		:type d: dict
-		"""
-		nmap_header = '<?xml version="1.0" encoding="UTF-8"?>'
-		nmap_header += '<!DOCTYPE nmaprun>'
-		nmap_header += '<?xml-stylesheet href="file:///usr/share/nmap/nmap.xsl" type="text/xsl"?>'
-		nmap_header += '<!-- Nmap scan initiated by DivideAndScan: https://github.com/snovvcrash/DivideAndScan -->'
-		nmap_header += '<!-- Nmap reports merged with nMap_Merger: https://github.com/CBHue/nMap_Merger -->'
-		nmap_header += f'''<nmaprun scanner="{d['scanner']}" args="(Example) {d['args']}" start="0" startstr="Thu Jan  1 00:00:00 1970" version="{d['version']}" xmloutputversion="{d['xmloutputversion']}">'''
-		nmap_header += f'''<scaninfo type="{d['type']}" protocol="{d['protocol']}" numservices="0" services="0"/>'''
-		nmap_header += '<verbose level="0"/>'
-		nmap_header += '<debugging level="0"/>'
-
-		with open(merged_xml, 'w') as fd:
-			fd.write(nmap_header)
-
-	@staticmethod
-	def add_footer(merged_xml, n):
-		"""
-		Add XML footer to the merged Nmap XML report.
-
-		:param merged_xml: merged Nmap XML report filename
-		:type merged_xml: str
-		:param n: number of hosts in merged Nmap XML report
-		:type n: int
-		"""
-		nmap_footer = f'<runstats><finished time="0" timestr="Thu Jan  1 00:00:00 1970" elapsed="0" summary="Nmap done at Thu Jan  1 00:00:00 1970; {str(n)} IP address scanned in 0.0 seconds" exit="success"/>'
-		nmap_footer += '</runstats>'
-		nmap_footer += '</nmaprun>'
-
-		with open(merged_xml, 'a') as mfd:
-			mfd.write(nmap_footer)
-
-	def merge_nmap(self, xml_file, merged_xml):
-		"""
-		Add another Nmap XML report contents to the intermediate merged XML report.
-
-		:param xml_file: current Nmap XML report filename to be merged
-		:type xml_file: pathlib.PosixPath
-		:param merged_xml: intermediate merged Nmap XML report filename
-		:type merged_xml: str
-		:return: the number of hosts in current Nmap XML report
-		:rtype: int
-		"""
-		with open(merged_xml, mode='a', encoding='utf-8') as mfd:
-			with open(xml_file) as fd:
-				nmap_xml, n = ET.parse(fd), 0
-				for host in nmap_xml.findall('host'):
-					hostnames = host.find('hostnames')
-					if hostnames is not None:
-						ip = host.find('address').attrib['addr']
-						if self.dns:
-							domains = self.ip_domains_dict[ip]
-							if domains:
-								for domain in domains:
-									hostname = SubElement(hostnames, 'hostname')
-									hostname.set('name', domain)
-									hostname.set('type', 'A')
-
-					chost = ET.tostring(host, encoding='unicode', method='xml')
-					mfd.write(chost)
-					mfd.flush()
-					n += 1
-
-		return n
+			merged_grepable = Path(f'{self.output.filename}.gnmap')
+			merged_grepable.write_text(merged.to_gnmap(), encoding='utf-8')
+			restore_sudo_ownership(merged_grepable)
+			Logger.print_success(f'Merged grepable report -> {merged_grepable.resolve()}')

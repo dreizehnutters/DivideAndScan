@@ -13,17 +13,14 @@ class AddPortscanOutput(IAddPortscanOutput):
 		:return: a pair of values (portscan raw output filename, number of hosts added to DB)
 		:rtype: tuple
 		"""
-		items, hosts = [], set()
+		items = []
 		for line in self.portscan_raw:
 			try:
 				ip, ports = line.split(' -> ')
 			except Exception:
-				pass
-			else:
-				for port in ast.literal_eval(ports):
-					items.append({'ip': ip, 'port': int(port), 'domains': []})
-					hosts.add(ip)
+				continue
+			for port in ast.literal_eval(ports):
+				items.append({'ip': ip, 'port': int(port), 'proto': 'tcp', 'domains': []})
 
-		self.db.insert_multiple(items)
-
-		return (self.portscan_out, len(hosts))
+		num_hosts = self.save_items(items, source='rustscan')
+		return (self.portscan_out, num_hosts)

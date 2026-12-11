@@ -1,3 +1,4 @@
+from das.common import normalize_proto
 from das.parsers import IAddPortscanOutput
 
 
@@ -6,21 +7,27 @@ class AddPortscanOutput(IAddPortscanOutput):
 
 	def parse(self):
 		"""
-		Naabu raw output parser.
+		Naabu raw output parser (supports ip:port and ip:port/proto).
 
 		:return: a pair of values (portscan raw output filename, number of hosts added to DB)
 		:rtype: tuple
 		"""
-		items, hosts = [], set()
+		items = []
 		for line in self.portscan_raw:
+			line_s = line.strip()
+			if not line_s or line_s.startswith('#'):
+				continue
 			try:
-				ip, port = line.split(':')
+				ip, port_part = line_s.split(':', 1)
+				if '/' in port_part:
+					port, proto = port_part.split('/', 1)
+					proto = normalize_proto(proto)
+				else:
+					port, proto = port_part, 'tcp'
 			except Exception:
-				pass
-			else:
-				items.append({'ip': ip, 'port': int(port), 'domains': []})
-				hosts.add(ip)
+				continue
+			if proto in ('tcp', 'udp'):
+				items.append({'ip': ip.strip(), 'port': int(port), 'proto': proto, 'domains': []})
 
-		self.db.insert_multiple(items)
-
-		return (self.portscan_out, len(hosts))
+		num_hosts = self.save_items(items, source='naabu')
+		return (self.portscan_out, num_hosts)
