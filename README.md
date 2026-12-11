@@ -198,8 +198,13 @@ Run the complete incremental methodology (host discovery → open port sweep on 
 ~$ das xsl --update
 ~$ das xsl --show
 
-# Extract comma-separated unique open ports from any XML results directory
-~$ das parse --ports -dir ./results/scan-10_10_0_0-24-123456 -raw
+# Extract host:port socket lists for downstream tools (testssl.sh, sslyze, ssh-audit, nxc)
+~$ das -db corp parse ssl --sockets -o ssl-targets.txt
+~$ das parse ssh --sockets -i ./results/ -o ssh-targets.txt
+~$ das parse smb --sockets -i ./results/ -dns -raw
+
+# Extract comma-separated unique open ports from any XML file or directory
+~$ das parse --ports -i ./results/scan-10_10_0_0-24-123456 -raw -o open-ports.txt
 ```
 
 ### 1. Filling the DB
@@ -386,7 +391,7 @@ positional arguments:
     view                inspect Nmap XML results in a compact terminal table, per-port table, IP/port list, or JSON
     diff                diff two Nmap XML scan sets (files, globs, or dirs) and emit delta XML
     xsl                 manage the local XSLT stylesheet cache used for XML/HTML reports
-    parse               parse Nmap XML reports (TCP+UDP) by service names or extract unique open ports
+    parse               parse Nmap XML reports (TCP+UDP) into service URLs, host:port sockets (--sockets), or open port lists
     draw                visualize Nmap XML reports (optional "draw" extra)
     doctor              check environment readiness (scanner binaries, privileges, workspace, XSLT)
     tree                show contents of the active workspace directory (<DAS_HOME>) using tree

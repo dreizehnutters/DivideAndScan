@@ -1181,3 +1181,66 @@ def test_import_mixed_dir_lossless_merge_and_text(isolated_home, tmp_path):
 	# CLI arg parsing
 	a_imp = parse_args(['-db', 'corp', 'import', str(old_dir), '--ports-only', '-exclude', '10.0.0.1', '--dry-run'])
 	assert a_imp.subparser == 'import' and a_imp.ports_only is True and a_imp.dry_run is True
+
+
+# ------------------------------------------------------------------ das parse --sockets
+def test_parse_sockets_ssl_ssh_output_file_and_single_xml(isolated_home, tmp_path, capsys):
+	db_path = str(isolated_home / '.das' / 'db' / 'test.json')
+	xml_file = tmp_path / 'svc_scan.xml'
+	xml_file.write_text(
+		"""<?xml version="1.0" encoding="UTF-8"?>
+<nmaprun scanner="nmap" start="1700000100" version="7.94">
+<scaninfo type="syn" protocol="tcp"/>
+<host><status state="up"/><address addr="10.0.0.5" addrtype="ipv4"/>
+<hostnames><hostname name="dc01.corp.local" type="PTR"/></hostnames>
+<ports>
+  <port protocol="tcp" portid="2222"><state state="open"/><service name="ssh" product="OpenSSH" version="9.0"/>
+    <script id="ssh2-enum-algos" output="kex_algorithms: curve25519"/>
+  </port>
+  <port protocol="tcp" portid="443"><state state="open"/><service name="http" tunnel="ssl" product="nginx"/></port>
+  <port protocol="tcp" portid="636"><state state="open"/><service name="ldap"/>
+    <script id="ssl-cert" output="Subject: commonName=dc01.corp.local"/>
+  </port>
+  <port protocol="tcp" portid="3389"><state state="open"/><service name="ms-wbt-server"/>
+    <script id="ssl-enum-ciphers" output="TLSv1.2: TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"/>
+  </port>
+  <port protocol="tcp" portid="8443"><state state="closed"/><service name="https"/>
+    <script id="ssl-cert" output="should be ignored because port is closed"/>
+  </port>
+</ports></host>
+<host><status state="up"/><address addr="2001:0db8::0010" addrtype="ipv6"/>
+<ports>
+  <port protocol="tcp" portid="993"><state state="open"/><service name="imaps" tunnel="ssl"/></port>
+</ports></host>
+</nmaprun>""",
+		encoding='utf-8',
+	)
+
+	# 1. ssl sockets: finds 443 (tunnel=ssl), 636 (ssl-cert), 3389 (ssl-enum-ciphers), [2001:db8::10]:993; skips closed 8443!
+	ssl_out = tmp_path / 'out' / 'ssl-targets.txt'
+	np_ssl = NmapParser(db_path, services='ssl', raw_output=True, xml_dir=str(xml_file), sockets=True, out_file=str(ssl_out))
+	res_ssl = np_ssl.parse()
+	assert res_ssl == ['10.0.0.5:443', '10.0.0.5:636', '10.0.0.5:3389', '[2001:db8::10]:993']
+	assert ssl_out.read_text(encoding='utf-8').splitlines() == res_ssl
+	assert capsys.readouterr().out.strip().splitlines() == res_ssl
+
+	# 2. ssh sockets on non-standard port 2222 with -dns
+	np_ssh = NmapParser(db_path, services='ssh', dns=True, raw_output=True, xml_dir=str(xml_file), sockets=True)
+	assert np_ssh.parse() == ['dc01.corp.local:2222']
+	capsys.readouterr()
+
+	# 3. --match-output searches inside NSE script output text
+	np_out_match = NmapParser(db_path, services='curve25519', raw_output=True, xml_dir=str(xml_file), sockets=True, match_output=True)
+	assert np_out_match.parse() == ['10.0.0.5:2222']
+	capsys.readouterr()
+
+	# 4. --ports with -o writes comma-separated open ports to file
+	ports_out = tmp_path / 'open_ports.txt'
+	np_ports = NmapParser(db_path, raw_output=True, xml_dir=str(xml_file), out_file=str(ports_out))
+	_, _, fmt = np_ports.extract_open_ports()
+	assert fmt == '443,636,993,2222,3389'
+	assert ports_out.read_text(encoding='utf-8').strip() == '443,636,993,2222,3389'
+
+	# 5. CLI arg parsing
+	a_sock = parse_args(['parse', 'ssl', '--sockets', '--match-output', '-i', str(xml_file), '-o', str(ssl_out), '-raw'])
+	assert a_sock.sockets is True and a_sock.match_output is True and a_sock.xml_dir == str(xml_file) and a_sock.parse_out == str(ssl_out)

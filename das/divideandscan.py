@@ -364,16 +364,21 @@ def parse_args(argv=None):
 	parse_parser_epilog = """
 	examples:
 	  das parse http
-	  das -db testdb parse http,https,snmp -dns -raw
+	  das -db testdb parse http,https,snmp -dns -raw -o urls.txt
+	  das -db testdb parse ssl --sockets -o ssl-targets.txt
+	  das parse ssh --sockets -i ./results/ -o ssh-targets.txt
 	  das -db testdb parse --ports [-proto {all|tcp|udp}] [-raw]
-	  das parse --ports -dir ./scan-10_0_0_0-24-123456 -raw
+	  das parse --ports -i ./scan-10_0_0_0-24-123456 -raw
 	""".replace('\t', '')
-	parse_parser = subparser.add_parser('parse', formatter_class=RawDescriptionHelpFormatter, epilog=parse_parser_epilog, help='parse Nmap XML reports (TCP+UDP) by service names or extract unique open ports')
-	parse_parser.add_argument('services', nargs='?', action='store', type=str, default=None, help='service names to search for (comma-separated string of services)')
+	parse_parser = subparser.add_parser('parse', formatter_class=RawDescriptionHelpFormatter, epilog=parse_parser_epilog, help='parse Nmap XML reports (TCP+UDP) into service URLs, host:port sockets, or open port lists')
+	parse_parser.add_argument('services', nargs='?', action='store', type=str, default=None, help='service/pattern names to search for (comma-separated, e.g. http,https or ssl,ssh)')
+	parse_parser.add_argument('-S', '--sockets', action='store_true', default=False, help='output host:port sockets matching service attrs + NSE script IDs (e.g. ssl, ssh, smb)')
+	parse_parser.add_argument('--match-output', dest='match_output', action='store_true', default=False, help='when --sockets is used, also search inside NSE script output text')
 	parse_parser.add_argument('--ports', action='store_true', default=False, help='print comma-separated unique open ports found in XML reports')
-	parse_parser.add_argument('-dir', dest='xml_dir', action='store', type=str, default=None, help='directory containing XML files to parse (default: <DAS_HOME>/nmap_<DB>)')
+	parse_parser.add_argument('-i', '--input', '-dir', dest='xml_dir', action='store', type=str, default=None, help='XML file, glob, or directory to parse (default: <DAS_HOME>/nmap_<DB>)')
+	parse_parser.add_argument('-o', '--output', dest='parse_out', action='store', type=str, default=None, help='write extracted entries to this file (plain text, one per line)')
 	parse_parser.add_argument('-proto', action='store', type=str, choices=('all', 'tcp', 'udp', 'sctp'), default='all', help='protocol filter (default: all)')
-	parse_parser.add_argument('-dns', action='store_true', default=False, help='use domain name from DB instead of IP when printing output')
+	parse_parser.add_argument('-dns', action='store_true', default=False, help='use domain name from DB/XML instead of IP when printing output')
 	parse_parser.add_argument('-raw', action='store_true', default=False, help='print the results in a raw list (no decorations or colors)')
 
 	# ---------------------------------------------------------------- draw / doctor / tree / help
@@ -758,7 +763,17 @@ def main():
 			if args.dns and db_file.exists() and not args.raw:
 				logger.print_info(f'Using DB -> {db_file.resolve()}')
 
-			np = NmapParser(str(db_file), args.services, args.dns, args.raw, xml_dir=args.xml_dir, proto=args.proto)
+			np = NmapParser(
+				str(db_file),
+				args.services,
+				args.dns,
+				args.raw,
+				xml_dir=args.xml_dir,
+				proto=args.proto,
+				sockets=args.sockets,
+				match_output=args.match_output,
+				out_file=args.parse_out,
+			)
 			if args.ports:
 				np.extract_open_ports()
 			else:
