@@ -13,6 +13,7 @@ from tinydb import TinyDB
 from das.common import (
 	Logger,
 	das_home,
+	open_db,
 	sudo_prefix,
 	execute_command,
 	preflight_check,
@@ -52,7 +53,7 @@ class IAddPortscanOutput(ABC):
 		self.portscan_raw = []
 		self.portscan_out = None
 
-		self.db = TinyDB(db_path)
+		self.db = open_db(db_path)
 		if rm and not dry_run:
 			self.db.truncate()
 

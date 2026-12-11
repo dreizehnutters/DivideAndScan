@@ -13,6 +13,7 @@ from tinydb import TinyDB
 from das.common import (
 	Logger,
 	das_home,
+	open_db,
 	ip_sort_key,
 	normalize_proto,
 	restore_sudo_ownership,
@@ -256,7 +257,7 @@ class ScanImporter:
 			(das_home() / 'db' / 'raw').mkdir(parents=True, exist_ok=True)
 			(das_home() / f'nmap_{self.db_name}').mkdir(parents=True, exist_ok=True)
 
-		db = TinyDB(self.db_path)
+		db = open_db(self.db_path)
 		if self.rm and not self.dry_run:
 			db.truncate()
 			db.table('alive_hosts').truncate()

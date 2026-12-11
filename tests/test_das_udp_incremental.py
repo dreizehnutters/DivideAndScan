@@ -859,11 +859,15 @@ def test_xsl_resolution_caching_and_xsltproc(isolated_home, tmp_path):
 
 	run_calls = []
 
+	fake_xsltproc = tmp_path / 'fake_xsltproc'
+	fake_xsltproc.write_text('', encoding='utf-8')
+
 	def fake_subproc_run(cmd, check=False):
 		run_calls.append(cmd)
 		Path(cmd[-1]).write_text('<html></html>', encoding='utf-8')
 
-	with patch('subprocess.run', side_effect=fake_subproc_run):
+	with patch('shutil.which', return_value=str(fake_xsltproc)), \
+		patch('subprocess.run', side_effect=fake_subproc_run):
 		nm = NmapMerger(db_path, hosts='all', ports=None, output={'oX': out_base})
 		nm.generate()
 
@@ -1038,6 +1042,7 @@ def test_security_audit_regressions(isolated_home, tmp_path):
 
 	# 5. Workspace path with spaces is properly shlex-quoted in Nmap commands
 	spaced_ws = tmp_path / 'Client A Workspace'
+	(spaced_ws / 'db').mkdir(parents=True, exist_ok=True)
 	set_das_home(str(spaced_ws))
 	db_spaced = str(spaced_ws / 'db' / 'test.json')
 	upsert_port_items(TinyDB(db_spaced), [{'ip': '10.0.0.5', 'port': 22, 'proto': 'tcp', 'domains': []}])

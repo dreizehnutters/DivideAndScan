@@ -63,11 +63,13 @@ except ModuleNotFoundError:
 			self._write_table(tbl)
 
 	class _TinyDB:
-		def __init__(self, path):
+		def __init__(self, path, create_dirs=False):
 			self._path = Path(path)
-			self._path.parent.mkdir(parents=True, exist_ok=True)
+			if create_dirs:
+				self._path.parent.mkdir(parents=True, exist_ok=True)
 			if not self._path.exists():
-				self._path.write_text('{}', encoding='utf-8')
+				with open(self._path, 'w', encoding='utf-8') as fd:
+					fd.write('{}')
 			self._default = _Table(self, '_default')
 
 		def _read_all(self):

@@ -18,6 +18,7 @@ from pathlib import Path
 from datetime import datetime, timedelta
 
 import defusedxml.ElementTree as ET
+from tinydb import TinyDB
 
 BANNER = """\
 \033[0;37m -----------------------------------------------------------------------------------------------
@@ -72,6 +73,13 @@ def das_home():
 	if env_home:
 		return Path(env_home).expanduser().resolve()
 	return Path.home() / '.das'
+
+
+def open_db(db_path):
+	"""Open TinyDB safely, ensuring its parent directory exists first."""
+	p = Path(db_path)
+	p.parent.mkdir(parents=True, exist_ok=True)
+	return TinyDB(str(p))
 
 
 class Logger:

@@ -9,6 +9,7 @@ from tinydb import TinyDB
 from das.common import (
 	Logger,
 	das_home,
+	open_db,
 	sudo_prefix,
 	execute_command,
 	preflight_check,
@@ -62,7 +63,7 @@ class HostDiscovery:
 	):
 		self.db_path = db_path
 		self.db_name = Path(db_path).stem
-		self.db = TinyDB(db_path)
+		self.db = open_db(db_path)
 		self.target = target
 		self.scanner = scanner.lower()
 		self.ports = ports or DISCOVERY_PORTS
@@ -185,7 +186,7 @@ class HostDiscovery:
 	@staticmethod
 	def show(db_path, raw_output=False):
 		"""Print alive hosts currently stored in the DB."""
-		db = TinyDB(db_path)
+		db = open_db(db_path)
 		alive_hosts = get_alive_hosts(db)
 		if not raw_output:
 			Logger.print_info(f'Total alive hosts -> {len(alive_hosts)}')

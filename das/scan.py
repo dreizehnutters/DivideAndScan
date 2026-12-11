@@ -13,6 +13,7 @@ from tinydb import TinyDB
 from das.common import (
 	Logger,
 	das_home,
+	open_db,
 	sudo_prefix,
 	execute_command,
 	preflight_check,
@@ -113,7 +114,7 @@ class ScanBase:
 		"""
 		self.db_path = db_path
 		self.db_name = Path(db_path).stem
-		self.db = TinyDB(db_path)
+		self.db = open_db(db_path)
 		self.proto = proto
 		self.exclusions = exclusions
 		self.only_new = (hosts == 'new')

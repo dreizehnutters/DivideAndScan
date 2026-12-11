@@ -12,6 +12,7 @@ from tinydb import TinyDB
 from das.common import (
 	Logger,
 	das_home,
+	open_db,
 	sudo_prefix,
 	execute_command,
 	preflight_check,
@@ -224,7 +225,7 @@ class IncrementalEnum:
 			(das_home() / 'db' / 'raw').mkdir(parents=True, exist_ok=True)
 			(das_home() / f'nmap_{self.db_name}').mkdir(parents=True, exist_ok=True)
 
-		db = TinyDB(self.db_path)
+		db = open_db(self.db_path)
 		target_label = self.db_name
 
 		# --------------------------------------------------------- Phase 1: Host Discovery
