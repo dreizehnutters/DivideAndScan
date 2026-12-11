@@ -47,7 +47,26 @@ Potential use cases:
 
 ## How It Works
 
-![how-it-works.png](https://user-images.githubusercontent.com/23141800/113610892-67566080-9656-11eb-8520-8fa2dcaf3463.png)
+```mermaid
+flowchart TD
+    Targets["Targets (CIDR / IP / File) + Scope Exclusions"] --> P1["Phase 1: Host Alive Check<br/>das discover (Masscan IT+OT TCP/UDP or Nmap)"]
+    OldScans["Existing / External Scans<br/>(Masscan XML, Nmap XML, IP/Port lists)"] --> Imp["das import<br/>(ingest into any DB at any point)"]
+    P1 --> DB[("TinyDB Workspace<br/>alive_hosts + TCP/UDP ports + domains")]
+    Imp --> DB
+    DB --> P2["Phase 2: Open Port Sweep on Alive Hosts<br/>das add -alive (Masscan 1-49151 / Nmap / Naabu / etc.)"]
+    P2 --> DB
+    DB --> P3["Phase 3: Targeted Service & NSE Scans<br/>das scan (TCP + UDP, fast/slow/default profiles, parallel)"]
+    P3 --> RawXML["Per-Host Nmap XMLs<br/>&lt;DAS_HOME&gt;/nmap_&lt;db&gt;/&lt;ip&gt;.xml &amp; &lt;ip&gt;_udp.xml"]
+    Imp --> RawXML
+    DB --> P4["Phase 4: Concluding Top-N UDP Scan<br/>Nmap -sUV --top-ports 25 (feeds open UDP back to DB)"]
+    P4 --> RawXML
+    P4 --> DB
+    RawXML --> Merge["Phase 5: Lossless XML Ground Truth<br/>das.merge (max-info services/CPEs/NSE scripts, IPv4+IPv6)"]
+    Merge --> XML["Unified .xml"]
+    Merge --> HTML["HTML Report<br/>xsltproc + cached XSL_URL"]
+    Merge --> Text["Derived .nmap &amp; .gnmap<br/>(one unified host entry per IP)"]
+    Merge --> Triage["Post-Scan Triage<br/>das view | das parse | das diff"]
+```
 
 ## How to Install
 
@@ -125,7 +144,19 @@ Or install from a local clone (add `[draw]` extra only if you want the optional 
 
 ## How to Use
 
-![how-to-use.png](https://user-images.githubusercontent.com/23141800/113610915-6fae9b80-9656-11eb-8b1a-db503dd43861.png)
+```mermaid
+flowchart LR
+    Start["Start Engagement"] --> Doc["das doctor<br/>das xsl --update"]
+    Doc --> Choice{"Workflow"}
+    Choice -- "All-in-One" --> Enum["das enum &lt;target&gt;<br/>--check | full 4-phase"]
+    Choice -- "Step-by-Step" --> Step1["das discover &lt;target&gt;"]
+    Step1 --> Step2["das add -alive masscan ..."]
+    Step2 --> Step3["das scan -hosts all -oA report"]
+    Choice -- "Existing XMLs" --> Import["das import ./old-scans/"]
+    Import --> Step3
+    Enum --> Outputs["Triage &amp; Reporting<br/>das report | das view | das parse | das diff"]
+    Step3 --> Outputs
+```
 
 ### Incremental Workflow (`enum` / step-by-step)
 
@@ -259,59 +290,54 @@ In order to generate a report independently of the `scan` module, you should use
 ~$ das report -ports ports.txt -oA report2
 ```
 
-📑 **Note:** keep in mind that the `report` module does **not** search the DB when processing the `-hosts` or `-ports` options, but looks for Nmap raw reports directly in `~/.das/nmap_<DB_NAME>` directory instead; it means that `-hosts 127.0.0.1` argument value will be successfully resolved only if `~/.das/nmap_<DB_NAME>/127-0-0-1.*` files exist, and `-ports 80` argument value will be successfully resolved only if `~/.das/nmap_<DB_NAME>/port80.*` files exist.
+📑 **Note:** keep in mind that the `report` module does **not** search the DB when processing the `-hosts` or `-ports` options, but looks for Nmap raw reports directly in `~/.das/nmap_<DB_NAME>` directory instead; it means that `-hosts 127.0.0.1` argument value will be successfully resolved only if `<DAS_HOME>/nmap_<DB_NAME>/127.0.0.1.xml` files exist, and `-ports 80` argument value will be successfully resolved only if `~/.das/nmap_<DB_NAME>/port80.*` files exist.
 
 </td>
 </tr>
 </table>
 
 <details>
-<summary><strong>🔥 Example 🔥</strong></summary>
+<summary><strong>🔥 Example Internal Engagement Walkthrough 🔥</strong></summary>
 
-Let's enumerate open ports for all live machines on [Hack The Box](https://www.hackthebox.eu/home/machines).
-
-1. Add mappings "host ⇄ open ports" to the database with Masscan. For demonstration purposes I will exclude dynamic port range to avoid unnecessary stuff by using `-p1-49151`. On the second screenshot I'm reviewing scan results by hosts and by ports:
+1. Verify environment readiness and cache your XSLT stylesheet locally:
 
 ```console
-~$ das -db htb add -rm masscan '-e tun0 --rate 1000 -iL hosts.txt -p1-49151 --open'
+~$ das doctor
+[*] DivideAndScan version -> 1.1.0
+[+] Privileges -> non-root (sudo available)
+[+] nmap -> /usr/bin/nmap
+[+] masscan -> /usr/bin/masscan
+[+] xsltproc -> /usr/bin/xsltproc
+~$ das xsl --update
+[+] Cached stylesheet -> /home/user/.das/stylesheet.xsl
 ```
 
-<p align="center">
-  <img src="https://user-images.githubusercontent.com/23141800/117919590-f578d300-b2f5-11eb-8afb-f8e3ed851e62.png" alt="example-1.png">
-</p>
+2. Run a dry-run first inside a dedicated client workspace with out-of-scope exclusions, then execute the full 4-phase incremental scan (fast profile + curated IT/OT NSE + concluding top-25 UDP scan):
 
 ```console
-~$ das -db htb scan -hosts all -show
-~$ das -db htb scan -ports all -show
+~$ das -home ./client-a/.das -db corp enum 10.10.0.0/24 -exclude 10.10.0.1,10.10.0.254 --dry-run
+~$ das -home ./client-a/.das -db corp enum 10.10.0.0/24 -exclude 10.10.0.1,10.10.0.254 --rate 100 -o ./results -parallel -proc 4
 ```
 
-<p align="center">
-  <img src="https://user-images.githubusercontent.com/23141800/117919602-fa3d8700-b2f5-11eb-8d4a-f2edb0272e2e.png" alt="example-2.png">
-</p>
-
-2. Launch Nmap processes for each target to enumerate only ports that we're interested in (the open ports). On the second screenshot I'm doing the same but starting Nmap processes simultaneously:
+3. Inspect merged results directly in the terminal, ingest older scans at any point, or diff against a baseline:
 
 ```console
-~$ das -db htb scan -hosts all -oA report
+~$ das -home ./client-a/.das -db corp view --open --no-tcpwrapped
+┌───────────┬──────────────────┬───────────┬────────┐
+│ IP        │ HOSTNAMES        │ TCP       │ UDP    │
+├───────────┼──────────────────┼───────────┼────────┤
+│ 10.10.0.5 │ srv01.corp.local │ 22,80,443 │ 53,161 │
+│ 10.10.0.9 │ plc01.corp.local │ 502       │ 47808  │
+└───────────┴──────────────────┴───────────┴────────┘
+Open TCP ports: 22,80,443,502
+Open UDP ports: 53,161,47808
+
+# Ingest previous scan results into the same DB at any point
+~$ das -home ./client-a/.das -db corp import ./previous-scans/
+
+# Compare baseline vs. retest
+~$ das diff ./baseline/ ./results/ --mode removed -o improvements.xml
 ```
-
-<p align="center">
-  <img src="https://user-images.githubusercontent.com/23141800/117919624-03c6ef00-b2f6-11eb-9539-64a5a6ced1cf.png" alt="example-3.png">
-</p>
-
-```console
-~$ das -db htb scan -hosts all -oA report -nmap '-Pn -sVC -O' -parallel
-```
-
-<p align="center">
-  <img src="https://user-images.githubusercontent.com/23141800/117919633-0a556680-b2f6-11eb-8cbe-78d1e9ce16f1.png" alt="example-4.png">
-</p>
-
-3. As a result we now have a single report in all familiar Nmap formats (simple text, grepable, XML) as well as a pretty HTML report.
-
-<p align="center">
-  <img src="https://user-images.githubusercontent.com/23141800/117919635-0c1f2a00-b2f6-11eb-933f-ee812e6f6bd0.png" alt="example-5.png">
-</p>
 
 </details>
 
