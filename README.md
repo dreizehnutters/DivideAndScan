@@ -49,23 +49,23 @@ Potential use cases:
 
 ```mermaid
 flowchart TD
-    Targets["Targets (CIDR / IP / File) + Scope Exclusions"] --> P1["Phase 1: Host Alive Check<br/>das discover (Masscan IT+OT TCP/UDP or Nmap)"]
-    OldScans["Existing / External Scans<br/>(Masscan XML, Nmap XML, IP/Port lists)"] --> Imp["das import<br/>(ingest into any DB at any point)"]
-    P1 --> DB[("TinyDB Workspace<br/>alive_hosts + TCP/UDP ports + domains")]
-    Imp --> DB
-    DB --> P2["Phase 2: Open Port Sweep on Alive Hosts<br/>das add -alive (Masscan 1-49151 / Nmap / Naabu / etc.)"]
-    P2 --> DB
-    DB --> P3["Phase 3: Targeted Service & NSE Scans<br/>das scan (TCP + UDP, fast/slow/default profiles, parallel)"]
-    P3 --> RawXML["Per-Host Nmap XMLs<br/>&lt;DAS_HOME&gt;/nmap_&lt;db&gt;/&lt;ip&gt;.xml &amp; &lt;ip&gt;_udp.xml"]
-    Imp --> RawXML
-    DB --> P4["Phase 4: Concluding Top-N UDP Scan<br/>Nmap -sUV --top-ports 25 (feeds open UDP back to DB)"]
+    Targets["Targets: CIDR, IP, or File + Exclusions"] --> P1["Phase 1: Host Alive Check - das discover"]
+    OldScans["External Scans: Masscan XML, Nmap XML, Lists"] --> Imp["das import"]
+    P1 --> AliveDB["TinyDB: alive_hosts"]
+    Imp --> AliveDB
+    AliveDB --> P2["Phase 2: Open Port Sweep - das add -alive"]
+    P2 --> PortDB["TinyDB: TCP and UDP Open Ports + Domains"]
+    Imp --> PortDB
+    PortDB --> P3["Phase 3: Targeted Nmap TCP/UDP + NSE - das scan"]
+    AliveDB --> P4["Phase 4: Concluding Top-25 UDP Scan - Nmap -sUV"]
+    P3 --> RawXML["Per-Host Nmap XMLs in DAS_HOME/nmap_db"]
     P4 --> RawXML
-    P4 --> DB
-    RawXML --> Merge["Phase 5: Lossless XML Ground Truth<br/>das.merge (max-info services/CPEs/NSE scripts, IPv4+IPv6)"]
+    Imp --> RawXML
+    RawXML --> Merge["Phase 5: Lossless XML Ground Truth - das.merge"]
     Merge --> XML["Unified .xml"]
-    Merge --> HTML["HTML Report<br/>xsltproc + cached XSL_URL"]
-    Merge --> Text["Derived .nmap &amp; .gnmap<br/>(one unified host entry per IP)"]
-    Merge --> Triage["Post-Scan Triage<br/>das view | das parse | das diff"]
+    Merge --> HTML["HTML Report via xsltproc + XSL_URL"]
+    Merge --> Derived["Derived .nmap and .gnmap"]
+    Merge --> Triage["Triage: das view, das parse, das diff"]
 ```
 
 ## How to Install
@@ -146,15 +146,15 @@ Or install from a local clone (add `[draw]` extra only if you want the optional 
 
 ```mermaid
 flowchart LR
-    Start["Start Engagement"] --> Doc["das doctor<br/>das xsl --update"]
+    Start["Start Engagement"] --> Doc["das doctor / das xsl --update"]
     Doc --> Choice{"Workflow"}
-    Choice -- "All-in-One" --> Enum["das enum &lt;target&gt;<br/>--check | full 4-phase"]
-    Choice -- "Step-by-Step" --> Step1["das discover &lt;target&gt;"]
+    Choice -- "All-in-One" --> Enum["das enum target --check or full"]
+    Choice -- "Step-by-Step" --> Step1["das discover target"]
     Step1 --> Step2["das add -alive masscan ..."]
     Step2 --> Step3["das scan -hosts all -oA report"]
     Choice -- "Existing XMLs" --> Import["das import ./old-scans/"]
     Import --> Step3
-    Enum --> Outputs["Triage &amp; Reporting<br/>das report | das view | das parse | das diff"]
+    Enum --> Outputs["das report, das view, das parse, das diff"]
     Step3 --> Outputs
 ```
 
