@@ -340,7 +340,17 @@ def test_host_discovery_masscan_and_nmap(isolated_home, tmp_path):
 
 	hd_nmap = HostDiscovery(db_path, '10.0.0.0/24', scanner='nmap', ports='22,80,U:53,U:161')
 	nmap_cmd = hd_nmap.build_command(resolve_target_input('10.0.0.0/24'), tmp_path / 'd.xml')
-	assert '-sn -n -PS22,80 -PU53,161' in nmap_cmd
+	assert '-sn -n -PE -PP -PS22,80 -PA80,443 -PU53,161' in nmap_cmd
+
+	hd_nmap_opts = HostDiscovery(
+		db_path, '10.0.0.0/24', scanner='nmap', ports='22,80,U:53',
+		no_icmp=True, rdns=True, traceroute=True,
+	)
+	nmap_cmd_opts = hd_nmap_opts.build_command(resolve_target_input('10.0.0.0/24'), tmp_path / 'd2.xml')
+	assert '-PE' not in nmap_cmd_opts and '-PP' not in nmap_cmd_opts
+	assert '-sn -R ' in nmap_cmd_opts
+	assert '--traceroute' in nmap_cmd_opts
+	assert '-PA80,443' in nmap_cmd_opts
 
 	hd = HostDiscovery(db_path, '10.0.0.0/24', scanner='masscan', rate=200, wait=5, out_file=str(out_txt))
 	cmds = []
@@ -1244,3 +1254,55 @@ def test_parse_sockets_ssl_ssh_output_file_and_single_xml(isolated_home, tmp_pat
 	# 5. CLI arg parsing
 	a_sock = parse_args(['parse', 'ssl', '--sockets', '--match-output', '-i', str(xml_file), '-o', str(ssl_out), '-raw'])
 	assert a_sock.sockets is True and a_sock.match_output is True and a_sock.xml_dir == str(xml_file) and a_sock.parse_out == str(ssl_out)
+
+
+# ------------------------------------------------------------------ Multi-scanner discovery order independence
+def test_discover_masscan_and_nmap_any_order_merges_cleanly(isolated_home):
+	nmap_disc_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<nmaprun scanner="nmap" start="1700000100" version="7.94">
+<host><status state="up" reason="echo-reply"/><address addr="10.0.0.5" addrtype="ipv4"/>
+<hostnames><hostname name="srv01.corp.local" type="PTR"/></hostnames></host>
+<host><status state="up" reason="timestamp-reply"/><address addr="10.0.0.20" addrtype="ipv4"/>
+<hostnames><hostname name="printer01.corp.local" type="PTR"/></hostnames></host>
+</nmaprun>"""
+
+	def fake_exec(cmd, quiet=False, tee_path=None):
+		xml_path = cmd.split('-oX ')[-1].split()[0].strip("'")
+		if 'discover-masscan' in cmd:
+			Path(xml_path).write_text(MASSCAN_DISCOVERY_XML, encoding='utf-8')
+		else:
+			Path(xml_path).write_text(nmap_disc_xml, encoding='utf-8')
+		return 0
+
+	# Order A: masscan first, then nmap -rdns
+	db_a = str(isolated_home / '.das' / 'db' / 'order_a.json')
+	with patch('das.discover.execute_command', side_effect=fake_exec), \
+		patch('das.discover.preflight_check', return_value=([], [])):
+		HostDiscovery(db_a, '10.0.0.0/24', scanner='masscan').run()
+		HostDiscovery(db_a, '10.0.0.0/24', scanner='nmap', rdns=True).run()
+
+	# Order B: nmap -rdns first, then masscan
+	db_b = str(isolated_home / '.das' / 'db' / 'order_b.json')
+	with patch('das.discover.execute_command', side_effect=fake_exec), \
+		patch('das.discover.preflight_check', return_value=([], [])):
+		HostDiscovery(db_b, '10.0.0.0/24', scanner='nmap', rdns=True).run()
+		HostDiscovery(db_b, '10.0.0.0/24', scanner='masscan').run()
+
+	for db_p in (db_a, db_b):
+		db = TinyDB(db_p)
+		# Union of all alive hosts from both scanners (no duplicates)
+		assert get_alive_hosts(db) == ['10.0.0.5', '10.0.0.9', '10.0.0.20']
+		# Open discovery ports from Masscan preserved intact
+		docs = db.all()
+		assert {(d['ip'], d['port'], d['proto']) for d in docs} == {
+			('10.0.0.5', 22, 'tcp'),
+			('10.0.0.5', 161, 'udp'),
+			('10.0.0.9', 47808, 'udp'),
+		}
+		# rDNS PTR hostname from Nmap synced onto 10.0.0.5 port docs regardless of order!
+		for d in docs:
+			if d['ip'] == '10.0.0.5':
+				assert 'srv01.corp.local' in d['domains']
+
+	a_disc = parse_args(['discover', '10.0.0.0/24', '-scanner', 'nmap', '--no-icmp', '-rdns', '--traceroute'])
+	assert a_disc.no_icmp is True and a_disc.rdns is True and a_disc.traceroute is True

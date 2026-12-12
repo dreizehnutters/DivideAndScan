@@ -178,8 +178,9 @@ Run the complete incremental methodology (host discovery → open port sweep on 
 # Slow/stealthy profile with top-100 UDP conclusion
 ~$ das -db corp enum hosts.txt -profile slow -udp-top 100 -o ./results
 
-# Step-by-step incremental execution
+# Step-by-step incremental execution (you can run both masscan & nmap discovery in any order!)
 ~$ das -db corp discover 10.10.0.0/24 -rate 100
+~$ das -db corp discover 10.10.0.0/24 -scanner nmap -rdns
 ~$ das -db corp discover -show
 ~$ das -db corp add -alive masscan '--rate 100 -p1-49151 --wait 5'
 ~$ das -db corp scan -hosts all -profile fast -udp-top 25 -parallel -oA report
@@ -206,6 +207,12 @@ Run the complete incremental methodology (host discovery → open port sweep on 
 # Extract comma-separated unique open ports from any XML file or directory
 ~$ das parse --ports -i ./results/scan-10_10_0_0-24-123456 -raw -o open-ports.txt
 ```
+
+> **Host Discovery Tips (`das discover`):**
+> - **Masscan (default)**: Probes IT + OT/ICS TCP & UDP ports without ICMP — fast and immune to firewalls that spoof ICMP/TCP RST across empty subnets.
+> - **Nmap (`-scanner nmap`)**: Uses `-sn` (no port scan). On a directly attached LAN, ARP (`-PR`) is automatic and most reliable. Across routers, DaS combines `-PE -PP` (ICMP echo + timestamp; disable with `--no-icmp`), `-PS` (TCP SYN), `-PA80,443` (TCP ACK — passes stateless router ACLs), and `-PU` (UDP-only hosts).
+> - **rDNS & Topology**: Pass `-rdns` to resolve PTR records (`-R` instead of `-n`, synced into DB domains), `--traceroute` to map segment boundaries, or `-extra "-sL"` for a zero-probe rDNS scope sanity check.
+> - **Combine Both**: Running `discover -scanner masscan` and `discover -scanner nmap` on the same DB (in **either** order, without `-rm`) cleanly unions alive hosts, discovered open ports, and rDNS hostnames without duplicates or data loss.
 
 ### 1. Filling the DB
 

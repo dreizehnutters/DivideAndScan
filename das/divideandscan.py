@@ -96,6 +96,9 @@ def parse_args(argv=None):
 	discover_epilog = """
 	examples:
 	  das -db corp discover 10.10.0.0/24 -rate 200 -exclude 10.10.0.1,10.10.0.254
+	  das -db corp discover 10.10.0.0/24 -scanner nmap -rdns
+	  das -db corp discover 10.10.0.0/24 -scanner nmap --no-icmp --traceroute
+	  das -db corp discover 10.10.0.0/24 -scanner nmap -extra "-sL"   # rDNS scope sanity check (no probes)
 	  das -db corp discover targets.txt -rate 100 -o up_hosts.txt
 	  das -db corp discover 10.10.0.0/24 --dry-run
 	  das -db corp discover -show [-raw]
@@ -104,14 +107,17 @@ def parse_args(argv=None):
 		'discover',
 		formatter_class=RawDescriptionHelpFormatter,
 		epilog=discover_epilog,
-		help='Phase 1: discover alive hosts (Masscan TCP+UDP discovery ports or Nmap) and store in DB',
+		help='Phase 1: discover alive hosts (Masscan TCP+UDP discovery ports or Nmap -sn) and store in DB',
 	)
 	discover_parser.add_argument('target', nargs='?', action='store', type=str, default=None, help='CIDR, IP, comma-separated IPs/CIDRs, or path to targets file')
-	discover_parser.add_argument('-scanner', action='store', type=str, choices=('masscan', 'nmap'), default='masscan', help='host discovery engine (default: masscan)')
+	discover_parser.add_argument('-scanner', action='store', type=str, choices=('masscan', 'nmap'), default='masscan', help='host discovery engine: masscan (fast, open-port-only) or nmap (ARP/ICMP/SYN/ACK/UDP)')
 	discover_parser.add_argument('-ports', action='store', type=str, default=DISCOVERY_PORTS, help='discovery probe ports (default: IT + OT/ICS TCP & UDP ports)')
 	discover_parser.add_argument('-rate', '--rate', action='store', type=int, default=DEFAULT_MASSCAN_RATE, help=f'masscan packets/second (default: {DEFAULT_MASSCAN_RATE})')
 	discover_parser.add_argument('-wait', action='store', type=int, default=DEFAULT_MASSCAN_WAIT, help=f'masscan wait seconds after scan (default: {DEFAULT_MASSCAN_WAIT})')
 	discover_parser.add_argument('-e', '-interface', dest='interface', action='store', type=str, default=None, help='network interface to use')
+	discover_parser.add_argument('--no-icmp', dest='no_icmp', action='store_true', default=False, help='(-scanner nmap) omit -PE -PP ICMP probes (useful behind firewalls spoofing ICMP)')
+	discover_parser.add_argument('-rdns', dest='rdns', action='store_true', default=False, help='(-scanner nmap) resolve reverse DNS (-R instead of -n) and store PTR names in DB')
+	discover_parser.add_argument('--traceroute', dest='traceroute', action='store_true', default=False, help='(-scanner nmap) trace hop paths to reveal segment boundaries and firewalls')
 	discover_parser.add_argument('-extra', action='store', type=str, default=None, help='extra scanner options')
 	_add_exclusion_args(discover_parser)
 	discover_parser.add_argument('--dry-run', dest='dry_run', action='store_true', default=False, help='print the discovery command without executing it')
@@ -464,6 +470,9 @@ def main():
 					out_file=args.out_file,
 					exclusions=exclusions,
 					dry_run=args.dry_run,
+					no_icmp=args.no_icmp,
+					rdns=args.rdns,
+					traceroute=args.traceroute,
 				)
 				hd.run()
 

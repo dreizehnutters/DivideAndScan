@@ -4,8 +4,6 @@ import shlex
 from pathlib import Path
 from datetime import datetime
 
-from tinydb import TinyDB
-
 from das.common import (
 	Logger,
 	das_home,
@@ -20,11 +18,14 @@ from das.common import (
 	save_alive_hosts,
 	get_alive_hosts,
 )
+from das.merge import parse_xml_root, _canonical_host_key
 from das.profiles import (
 	DISCOVERY_PORTS,
 	DEFAULT_MASSCAN_RATE,
 	DEFAULT_MASSCAN_WAIT,
 )
+
+DEFAULT_ACK_DISCOVERY_PORTS = '80,443'
 
 
 def _split_discovery_ports_for_nmap(ports_spec):
@@ -41,6 +42,53 @@ def _split_discovery_ports_for_nmap(ports_spec):
 		else:
 			tcp_ports.append(token)
 	return (tcp_ports, udp_ports)
+
+
+def _extract_xml_hostnames(xml_path):
+	"""Extract {canonical_ip: [hostnames]} from an Nmap discovery XML file."""
+	root = parse_xml_root(Path(xml_path))
+	if root is None:
+		return {}
+	ip_hostnames = {}
+	for host_elem in root.findall('host'):
+		hkey = _canonical_host_key(host_elem)
+		if hkey is None:
+			continue
+		_, ip_str = hkey
+		hnames_elem = host_elem.find('hostnames')
+		if hnames_elem is None:
+			continue
+		names = sorted({
+			(h.attrib.get('name') or '').strip()
+			for h in hnames_elem.findall('hostname')
+			if (h.attrib.get('name') or '').strip()
+		})
+		if names:
+			ip_hostnames[ip_str] = names
+	return ip_hostnames
+
+
+def _sync_discovered_domains(db, ip_hostnames):
+	"""Attach resolved PTR/rDNS hostnames onto existing DB port docs and alive_hosts docs."""
+	if not ip_hostnames:
+		return
+
+	# Update existing port records in default table
+	for doc in db.all():
+		ip = doc.get('ip')
+		if ip in ip_hostnames and hasattr(doc, 'doc_id'):
+			merged = sorted(set(doc.get('domains', [])) | set(ip_hostnames[ip]))
+			if merged != doc.get('domains', []):
+				db.update({'domains': merged}, doc_ids=[doc.doc_id])
+
+	# Update alive_hosts table entries
+	alive_tbl = db.table('alive_hosts')
+	for doc in alive_tbl.all():
+		ip = doc.get('ip')
+		if ip in ip_hostnames and hasattr(doc, 'doc_id'):
+			merged = sorted(set(doc.get('domains', [])) | set(ip_hostnames[ip]))
+			if merged != doc.get('domains', []):
+				alive_tbl.update({'domains': merged}, doc_ids=[doc.doc_id])
 
 
 class HostDiscovery:
@@ -60,6 +108,9 @@ class HostDiscovery:
 		out_file=None,
 		exclusions=None,
 		dry_run=False,
+		no_icmp=False,
+		rdns=False,
+		traceroute=False,
 	):
 		self.db_path = db_path
 		self.db_name = Path(db_path).stem
@@ -75,6 +126,9 @@ class HostDiscovery:
 		self.out_file = out_file
 		self.exclusions = exclusions
 		self.dry_run = dry_run
+		self.no_icmp = no_icmp
+		self.rdns = rdns
+		self.traceroute = traceroute
 
 		if self.scanner not in ('masscan', 'nmap'):
 			raise ValueError(f"Unsupported discovery scanner '{self.scanner}'. Choose 'masscan' or 'nmap'.")
@@ -103,23 +157,33 @@ class HostDiscovery:
 				f'-oX {xml_quoted}'
 			)
 
-		# Nmap host discovery (-sn with TCP SYN & UDP probes matching discovery ports)
+		# Nmap host discovery (-sn):
+		# - Automatic ARP (-PR) on local LANs
+		# - Across routers: ICMP Echo+Timestamp (-PE -PP unless --no-icmp),
+		#   TCP SYN (-PS), TCP ACK (-PA80,443 for stateless ACLs), and UDP (-PU).
 		tcp_ports, udp_ports = _split_discovery_ports_for_nmap(self.ports)
 		probes = []
+		if not self.no_icmp:
+			probes.extend(['-PE', '-PP'])
 		if tcp_ports:
 			probes.append(f'-PS{",".join(tcp_ports)}')
+			probes.append(f'-PA{DEFAULT_ACK_DISCOVERY_PORTS}')
 		if udp_ports:
 			probes.append(f'-PU{",".join(udp_ports)}')
 		probe_str = ' '.join(probes)
+		dns_flag = '-R' if self.rdns else '-n'
+		trace_part = ' --traceroute' if self.traceroute else ''
+
 		return (
-			f'{prefix}nmap --privileged -sn -n {probe_str}'
+			f'{prefix}nmap --privileged -sn {dns_flag} {probe_str}{trace_part}'
 			f'{iface_part}{exc_part}{extra_part} '
 			f'-oX {xml_quoted} {target_info["scanner_input"]}'
 		)
 
 	def run(self):
 		"""
-		Execute Phase 1 host discovery, store alive hosts (and any open discovery ports) in DB.
+		Execute Phase 1 host discovery, store alive hosts (and any open discovery ports / rDNS names) in DB.
+		Safe to run repeatedly with different scanners (e.g. masscan + nmap in any order) without losing data.
 
 		:return: tuple (alive_hosts, port_items, xml_path, alive_txt_path)
 		"""
@@ -150,9 +214,12 @@ class HostDiscovery:
 			Logger.print_warning(f'Host discovery command exited with status {rc}')
 
 		alive_hosts, port_items = parse_xml_open_ports(xml_path)
+		ip_hostnames = _extract_xml_hostnames(xml_path)
+
 		if self.exclusions and self.exclusions.active:
 			alive_hosts, exc_cnt = self.exclusions.filter_ips(alive_hosts)
 			port_items = [i for i in port_items if not self.exclusions.is_excluded(i['ip'])]
+			ip_hostnames = {ip: names for ip, names in ip_hostnames.items() if not self.exclusions.is_excluded(ip)}
 			if exc_cnt:
 				Logger.print_info(f'Excluded {exc_cnt} out-of-scope host(s) from discovery results')
 
@@ -161,8 +228,23 @@ class HostDiscovery:
 			return ([], [], xml_path, None)
 
 		save_alive_hosts(self.db, alive_hosts, source=f'discover:{self.scanner}')
+
+		# Attach any existing alive_hosts domains (from an earlier nmap -rdns run) onto new port items
+		alive_domain_map = {
+			doc['ip']: doc.get('domains', [])
+			for doc in self.db.table('alive_hosts').all()
+			if doc.get('ip') and doc.get('domains')
+		}
+		for item in port_items:
+			extra_domains = set(alive_domain_map.get(item['ip'], [])) | set(ip_hostnames.get(item['ip'], []))
+			if extra_domains:
+				item['domains'] = sorted(set(item.get('domains', [])) | extra_domains)
+
 		if port_items:
 			upsert_port_items(self.db, port_items)
+
+		if ip_hostnames:
+			_sync_discovered_domains(self.db, ip_hostnames)
 
 		alive_txt_path.write_text('\n'.join(alive_hosts) + '\n', encoding='utf-8')
 		restore_sudo_ownership(xml_path)
@@ -179,7 +261,9 @@ class HostDiscovery:
 		Logger.print_info(f'Alive hosts list -> {alive_txt_path.resolve()}')
 		Logger.print_success(f'Discovered {len(alive_hosts)} reachable host(s) ({len(port_items)} open discovery port(s))')
 		for ip in alive_hosts:
-			Logger.print_success(f'  {ip}')
+			names = ip_hostnames.get(ip)
+			suffix = f' ({", ".join(names)})' if names else ''
+			Logger.print_success(f'  {ip}{suffix}')
 
 		return (alive_hosts, port_items, xml_path, alive_txt_path)
 
@@ -188,11 +272,18 @@ class HostDiscovery:
 		"""Print alive hosts currently stored in the DB."""
 		db = open_db(db_path)
 		alive_hosts = get_alive_hosts(db)
+		domain_map = {
+			doc['ip']: doc.get('domains', [])
+			for doc in db.table('alive_hosts').all()
+			if doc.get('ip') and doc.get('domains')
+		}
 		if not raw_output:
 			Logger.print_info(f'Total alive hosts -> {len(alive_hosts)}')
 		for ip in alive_hosts:
 			if raw_output:
 				print(ip)
 			else:
-				Logger.print_success(ip)
+				names = domain_map.get(ip)
+				suffix = f' ({", ".join(names)})' if names else ''
+				Logger.print_success(f'{ip}{suffix}')
 		return alive_hosts
