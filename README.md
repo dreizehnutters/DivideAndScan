@@ -418,3 +418,10 @@ options:
 * [ ] Add [ZMap](https://github.com/zmap/zmap) parser
 * [x] <strike>Store hostnames (if there're any) next to their IP values</strike>
 * [x] <strike>Add `fuff` switch to automate web directory fuzzing</strike> (added `parse` module)
+
+---
+
+### Part of the Toolkit
+* **This tool:** 4-phase incremental TCP/UDP/IPv6 discovery, scanning, and lossless XML merging.
+* **Pair with:** [nex](https://github.com/dreizehnutters/nex) (XML slicing, diffing & socket extraction)
+* **Downstream:** [NmapView](https://github.com/dreizehnutters/NmapView) (offline HTML report) · [vide](https://github.com/dreizehnutters/vide) (automated web/TLS/SSH follow-up)
